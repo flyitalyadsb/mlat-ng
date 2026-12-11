@@ -622,11 +622,22 @@ impl Worker {
         let sites_dof = ctx.sites as i32 + alt.is_some() as i32 - 4;
         let can_fix = sites_dof >= 1;
         let guesses = guesses(self.aircraft.get(&icao), meas, alt, t);
+        let mut sites = ctx.sites;
+        let mut contributors = std::borrow::Cow::Borrowed(used);
         let mut accepted = false;
         let mut fix_used: Option<Fix> = None;
         if can_fix {
             self.stats.solves.fetch_add(1, Ordering::Relaxed);
             if let Some(fix) = solver::solve(&SolveInput { meas, cov, alt, guesses: &guesses }) {
+                if fix.used.contains(&false) {
+                    let kept = |i: usize| fix.used[i];
+                    sites = distinct_sites(meas.iter().enumerate().filter(|(i, _)| kept(*i)).map(|(_, m)| m));
+                    contributors = std::borrow::Cow::Owned(used.iter().enumerate().filter(|(i, _)| kept(*i)).map(|(_, &k)| k).collect());
+                    if sites + usize::from(alt.is_some()) < 5 {
+                        self.stats.tracks_refused_dof0.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
                 if fix.err_h < 5000.0 {
                     self.stats.fixes.fetch_add(1, Ordering::Relaxed);
                     let ac = self.aircraft.get_mut(&icao).unwrap();
@@ -697,9 +708,11 @@ impl Worker {
                 }
             }
         }
+        let used = contributors.as_ref();
+        let n = used.len();
         let published = if accepted {
             cx.fx.used.extend_from_slice(used);
-            let p = self.emit(icao, fix_used.as_ref(), n, t, now, used, cx);
+            let p = self.emit(icao, fix_used.as_ref(), n, sites, t, now, used, cx);
             // Credit the receivers with a position that reached the map
             // (not the bench copies of ADS-B aircraft), for their page.
             let to_map = self.bench_out.is_none() || self.aircraft.get(&icao).is_none_or(|ac| now - ac.last_adsb >= 30.0);
@@ -869,7 +882,7 @@ impl Worker {
         ac.last_vel_update = t_arr;
         self.stats.two_site_tracked.fetch_add(1, Ordering::Relaxed);
         // The published position, taken back to the solution's time.
-        if let (Some(pos), Some(p)) = (self.emit(icao, Some(&fix), 2, t_arr, now, &[], cx), truth) {
+        if let (Some(pos), Some(p)) = (self.emit(icao, Some(&fix), 2, 2, t_arr, now, &[], cx), truth) {
             let back = [pos[0] - shift[0], pos[1] - shift[1], pos[2] - shift[2]];
             self.shared.diag.lock().unwrap().two_site_pub.push_back((now, dist(&p, &back)));
         }
@@ -944,7 +957,7 @@ impl Worker {
     /// Publish the aircraft's position; served receivers in `to` (the ones
     /// whose copies made it) also get it back as a result line.
     #[allow(clippy::too_many_arguments)]
-    fn emit(&mut self, icao: u32, fix: Option<&Fix>, n: usize, t: f64, now: f64, to: &[RxKey], cx: &Cx) -> Option<Ecef> {
+    fn emit(&mut self, icao: u32, fix: Option<&Fix>, n: usize, sites: usize, t: f64, now: f64, to: &[RxKey], cx: &Cx) -> Option<Ecef> {
         let publish = !self.served_output_only || to.iter().any(|k| cx.rx(k).is_some_and(|r| r.serve.is_some()));
         let ac = self.aircraft.get_mut(&icao).unwrap();
         if t - ac.last_out < 0.5 {
@@ -1002,7 +1015,7 @@ impl Worker {
                 alt_m: l.alt,
                 cov: Some([[cov[(0, 0)], cov[(0, 1)], cov[(0, 2)]], [cov[(1, 0)], cov[(1, 1)], cov[(1, 2)]], [cov[(2, 0)], cov[(2, 1)], cov[(2, 2)]]]),
                 receivers: n,
-                distinct: n,
+                distinct: sites,
                 vel_kt: vel.then(|| (gs * trk.cos(), gs * trk.sin())),
                 vrate_fpm: vel.then(|| tr.vrate_fpm()),
                 callsign: None,
@@ -1270,8 +1283,8 @@ struct GroupCtx {
 
 /// Number of distinct sites among the measurements: receivers closer than
 /// 1 km merge into one (mlat-server's `is_distinct` rule).
-pub(crate) fn distinct_sites(meas: &[Meas]) -> usize {
-    let mut reps: Vec<Ecef> = Vec::with_capacity(meas.len());
+pub(crate) fn distinct_sites<'a>(meas: impl IntoIterator<Item = &'a Meas>) -> usize {
+    let mut reps: Vec<Ecef> = Vec::new();
     for m in meas {
         if !reps.iter().any(|r| dist(r, &m.rx) < 1000.0) {
             reps.push(m.rx);
@@ -1314,3 +1327,6 @@ pub(crate) fn adsb_at(h: &VecDeque<(Ecef, f64)>, t: f64) -> Option<Ecef> {
         .min_by(|a, b| (a.1 - t).abs().total_cmp(&(b.1 - t).abs()))
         .map(|(p, _)| p)
 }
+
+#[cfg(test)]
+mod tests;

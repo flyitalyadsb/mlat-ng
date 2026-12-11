@@ -259,11 +259,12 @@ struct SyncObs {
 
 struct Variant {
     interval: f64,
-    holdout: bool,
     obs: Vec<SyncObs>,
 }
 
 struct SyncEntry {
+    /// Frame-level selection is the same whichever CPR partner carried the frame.
+    held: [bool; 2],
     /// (pos A, pos B, icao, altitude ft of B) when the pair is a usable reference
     valid: Option<(Ecef, Ecef, u32, i32)>,
     variants: Vec<Variant>,
@@ -1647,7 +1648,8 @@ impl Engine {
             } else {
                 self.stats.sync_points.fetch_add(1, Ordering::Relaxed);
             }
-            self.sync.insert(key, SyncEntry { valid, variants: Vec::new() });
+            let held = [ma, mb].map(|frame| held_frame(frame, self.cfg.holdout_every));
+            self.sync.insert(key, SyncEntry { valid, held, variants: Vec::new() });
             self.sync_expiry.push_back((now, key));
         }
         let entry = self.sync.get_mut(&key).unwrap();
@@ -1662,10 +1664,7 @@ impl Engine {
         let vi = match entry.variants.iter().position(|v| (v.interval - interval).abs() < 0.75e-3) {
             Some(i) => i,
             None => {
-                let holdout = self.cfg.holdout_every > 0
-                    && entry.variants.is_empty()
-                    && fxhash(&key) % self.cfg.holdout_every == 0;
-                entry.variants.push(Variant { interval, holdout, obs: Vec::new() });
+                entry.variants.push(Variant { interval, obs: Vec::new() });
                 entry.variants.len() - 1
             }
         };
@@ -1702,23 +1701,23 @@ impl Engine {
         if variant.obs.iter().any(|o| o.rx == k) {
             return;
         }
-        if variant.holdout {
-            if variant.obs.is_empty() {
-                if let Some(mk) = MsgKey::new(mb) {
-                    self.holdout_due.push_back((now + 1.5, mk));
-                    self.holdout_groups.insert(mk, Group { first_wall: now, copies: Vec::new(), truth: Some((pb, alt_b, icao)) });
-                }
+        let [hold_a, hold_b] = entry.held;
+        if hold_b {
+            let mk = MsgKey::new(mb).unwrap();
+            let g = self.holdout_groups.entry(mk).or_insert_with(|| {
+                self.holdout_due.push_back((now + 1.5, mk));
+                Group { first_wall: now, copies: Vec::new(), truth: Some((pb, alt_b, icao)) }
+            });
+            // Overlapping CPR pairs can carry the very same receiver reading.
+            if g.copies.len() < MAX_COPIES && !g.copies.contains(&(k, obs.sb)) {
+                g.copies.push((k, obs.sb));
             }
+        }
+        if hold_a && hold_b {
             variant.obs.push(obs);
-            if let Some(mk) = MsgKey::new(mb) {
-                if let Some(g) = self.holdout_groups.get_mut(&mk) {
-                    if g.copies.len() < MAX_COPIES {
-                        g.copies.push((k, obs.sb));
-                    }
-                }
-            }
             return;
         }
+        let training = [(!hold_a).then_some(pa), (!hold_b).then_some(pb)];
         let previous: Vec<SyncObs> = variant.obs.clone();
         variant.obs.push(obs);
         let (mut ok, mut bad) = (0, 0);
@@ -1729,7 +1728,7 @@ impl Engine {
             if self.rxs.get(&q.rx).is_some_and(|r| r.epoch != q.epoch) {
                 continue;
             }
-            let (o, b) = self.pair_update(k, &obs, q, now, (pa, pb));
+            let (o, b) = self.pair_update(k, &obs, q, now, training);
             ok += o;
             bad += b;
         }
@@ -1742,7 +1741,7 @@ impl Engine {
     }
 
     /// Returns the observations the pair (accepted, rejected).
-    fn pair_update(&mut self, k: RxKey, o: &SyncObs, q: SyncObs, now: f64, at: (Ecef, Ecef)) -> (u32, u32) {
+    fn pair_update(&mut self, k: RxKey, o: &SyncObs, q: SyncObs, now: f64, at: [Option<Ecef>; 2]) -> (u32, u32) {
         let pk = pair_key(k, q.rx);
         if !self.pairs.contains_key(&pk) {
             let (Some(r1), Some(r2)) = (self.rxs.get(&k), self.rxs.get(&q.rx)) else { return (0, 0) };
@@ -1774,7 +1773,10 @@ impl Engine {
         // Orientation: the model is theta = s_b - s_a with a = the lower key.
         let (a, b) = if k == pk.0 { (o, &q) } else { (&q, o) };
         let (mut ok, mut bad) = (0, 0);
-        for (sa, sb) in [(a.tda, b.tda), (a.tdb, b.tdb)] {
+        for ((sa, sb), pos) in [(a.tda, b.tda), (a.tdb, b.tdb)].into_iter().zip(at) {
+            if pos.is_none() {
+                continue;
+            }
             match m.observe(sa, sb - sa, now) {
                 Outcome::Accepted => {
                     ok += 1;
@@ -1799,7 +1801,7 @@ impl Engine {
     /// Both receivers' view of one sync observation, for the survey: for
     /// each of the pair's two positions, z = (t_dK - t_dR) * c and the unit
     /// vector from R to the aircraft in R's local frame (survey.rs).
-    fn survey_observe(&mut self, k: RxKey, o: &SyncObs, q: &SyncObs, now: f64, at: (Ecef, Ecef)) {
+    fn survey_observe(&mut self, k: RxKey, o: &SyncObs, q: &SyncObs, now: f64, at: [Option<Ecef>; 2]) {
         let (Some(r1), Some(r2)) = (self.rxs.get(&k), self.rxs.get(&q.rx)) else { return };
         if r1.suspect || r2.suspect {
             return;
@@ -1812,9 +1814,10 @@ impl Engine {
             [e(0), e(1), e(2)]
         };
         let (c1, c2) = (r1.cov, r2.cov);
-        let obs = [(at.0, o.tda, q.tda), (at.1, o.tdb, q.tdb)];
+        let obs = [(at[0], o.tda, q.tda), (at[1], o.tdb, q.tdb)];
         let mut out = Vec::with_capacity(4);
         for (p, t1, t2) in obs {
+            let Some(p) = p else { continue };
             out.push((c1, c2, t1, (t2 - t1) * C_AIR, unit(r1, &p)));
             out.push((c2, c1, t2, (t1 - t2) * C_AIR, unit(r2, &p)));
         }
@@ -2717,6 +2720,16 @@ fn corrected(enu: &Enu, d: &[f64; 3]) -> Ecef {
     ]
 }
 
+fn held_frame(frame: &[u8], every: u64) -> bool {
+    if every == 0 {
+        return false;
+    }
+    // Mix high bits into the selection as feed subsampling also uses FNV.
+    let hash = fxhash(frame);
+    let mixed = (hash ^ (hash >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    (mixed ^ (mixed >> 32)) % every == 0
+}
+
 pub(crate) fn fxhash(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &x in b {
@@ -2800,6 +2813,33 @@ mod tests {
         assert!(sigma < 100.0, "{sigma}");
         assert_eq!(e.stats.alt_geo_fallback.load(Ordering::Relaxed), 1);
         assert_eq!(e.stats.alt_geo_corrected.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn held_frame_never_trains_either_overlapping_clock_pair() {
+        let mut e = engine();
+        e.cfg.holdout_every = 2;
+        let (a, b) = (add_rx(&mut e, 1, 9.0), add_rx(&mut e, 2, 9.2));
+        let frame = |odd, held, lon| (0..500).find_map(|i| {
+            let f = crate::sim::test_df17_position(0x123456, 45.1, lon + f64::from(i) * 0.0001, 30_000, odd);
+            (held_frame(&f, 2) == held).then_some(f)
+        }).unwrap();
+        let first = frame(false, false, 9.10);
+        let middle = frame(true, true, 9.11);
+        let last = frame(false, false, 9.12);
+        let hz = e.rxs[&a].freq;
+        for conn in [1, 2] {
+            e.on_sync(conn, 100.0 * hz, 101.0 * hz, &first, &middle, 101.2);
+        }
+        let pair = pair_key(a, b);
+        assert_eq!(e.pairs[&pair].updates, 1);
+        assert_eq!(e.holdout_groups[&MsgKey::new(&middle).unwrap()].copies.len(), 2);
+        for conn in [1, 2] {
+            e.on_sync(conn, 102.0 * hz, 101.0 * hz, &last, &middle, 102.2);
+        }
+        assert_eq!(e.pairs[&pair].updates, 2);
+        assert_eq!(e.holdout_due.len(), 1);
+        assert_eq!(e.holdout_groups.len(), 1);
     }
 
     #[test]

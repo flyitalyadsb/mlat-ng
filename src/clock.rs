@@ -315,16 +315,10 @@ impl PairModel {
     }
 
     /// a's clock time at the instant b's clock reads `s_b` (the inverse of
-    /// `predict`, whose model is a function of a's time). A fixed point:
-    /// theta changes by at most |drift| <= ~2e-4 per second of a's time, so
-    /// each iteration shrinks the error ~5000-fold; the first guess can be off
-    /// by drift x offset (offsets reach 1e6 s), four more reach the ns level.
+    /// `predict`, whose offset is affine in a's local time).
     pub fn a_time_at(&self, s_b: f64) -> f64 {
-        let mut s_a = s_b - self.predict(s_b).0;
-        for _ in 0..4 {
-            s_a = s_b - self.predict(s_a).0;
-        }
-        s_a
+        let b_ref = self.s_ref + self.base + self.x[0];
+        self.s_ref + (s_b - b_ref) / (1.0 + self.rate())
     }
 
     pub fn drift_ppm(&self) -> f64 {

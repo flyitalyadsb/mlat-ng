@@ -113,7 +113,12 @@ pub fn normalize(
     copies: &[Copy],
     mut edge: impl FnMut(usize, usize) -> Option<(f64, f64)>,
 ) -> Option<Normalized> {
-    normalize_with_rates(nodes, copies, |i, j| edge(i, j).map(|(theta, var)| (theta, var, 0.0)))
+    // A constant-offset edge is valid at any local time, including on bridges.
+    let mut anchors = vec![0.0; nodes.len()];
+    for c in copies {
+        anchors[c.node] = c.s;
+    }
+    normalize_with_rates(nodes, copies, &anchors, |i, j| edge(i, j).map(|(theta, var)| (theta, var, 0.0)))
 }
 
 /// As `normalize`, with `edge(i, j)` = (theta, var, rate), rate =
@@ -123,27 +128,21 @@ pub fn normalize(
 pub fn normalize_with_rates(
     nodes: &[Node],
     copies: &[Copy],
+    anchors: &[f64],
     mut edge: impl FnMut(usize, usize) -> Option<(f64, f64, f64)>,
 ) -> Option<Normalized> {
     let n = nodes.len();
-    if n < 2 || copies.len() < 2 {
+    if n < 2 || copies.len() < 2 || anchors.len() != n {
         return None;
     }
     let mut edges = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
             if let Some((theta, var, rate)) = edge(i, j) {
-                if var.is_finite() && var > 0.0 && theta.is_finite() && rate.is_finite() {
+                if var.is_finite() && var > 0.0 && theta.is_finite() && rate.is_finite() && rate > -1.0 {
                     edges.push(Edge { i, j, theta, var, rate });
                 }
             }
-        }
-    }
-    // Each node's first copy: where its edges were read.
-    let mut s_first = vec![f64::NAN; n];
-    for c in copies {
-        if s_first[c.node].is_nan() {
-            s_first[c.node] = c.s;
         }
     }
     let mut dropped = 0;
@@ -152,6 +151,21 @@ pub fn normalize_with_rates(
     let mut has_copy = vec![false; n];
     for c in copies {
         has_copy[c.node] = true;
+    }
+    // A single pair already supplies the complete affine map into node 1.
+    // Its offset uncertainty is shared by every copy converted from node 0.
+    if n == 2 && has_copy[0] && has_copy[1] {
+        let e = edges.first()?;
+        let slope = 1.0 + e.rate;
+        let t = copies.iter().map(|c| {
+            if c.node == 0 { anchors[0] + e.theta + slope * (c.s - anchors[0]) } else { c.s }
+        }).collect();
+        let cov = DMatrix::from_fn(copies.len(), copies.len(), |i, j| {
+            let shared = if copies[i].node == 0 && copies[j].node == 0 { e.var } else { 0.0 };
+            let jitter = if copies[i].node == 0 { slope * nodes[0].jitter } else { nodes[1].jitter };
+            shared + if i == j { jitter * jitter } else { 0.0 }
+        });
+        return Some(Normalized { copies: (0..copies.len()).collect(), t, cov, edges: 1, dropped: 0 });
     }
     loop {
         if edges.is_empty() {
@@ -188,29 +202,53 @@ pub fn normalize_with_rates(
                 k += 1;
             }
         }
-        // Normal equations of c_i - c_j = theta_ij, c_ref = 0.
+        // The graph Laplacian serves both the relative clock slopes and the
+        // normalized times of the anchors. The reference anchors both solves.
         let mut a = DMatrix::<f64>::zeros(k, k);
         let mut b = nalgebra::DVector::<f64>::zeros(k);
         let used: Vec<&Edge> = edges.iter().filter(|e| comp[e.i] == best).collect();
         for e in &used {
             let w = 1.0 / e.var;
             let (si, sj) = (slot[e.i], slot[e.j]);
+            let rate_rhs = w * e.rate.ln_1p();
             if si != usize::MAX {
                 a[(si, si)] += w;
-                b[si] += w * e.theta;
+                b[si] += rate_rhs;
             }
             if sj != usize::MAX {
                 a[(sj, sj)] += w;
-                b[sj] -= w * e.theta;
+                b[sj] -= rate_rhs;
             }
             if si != usize::MAX && sj != usize::MAX {
                 a[(si, sj)] -= w;
                 a[(sj, si)] -= w;
             }
         }
-        let chol = a.clone().cholesky()?;
+        let chol = a.cholesky()?;
+        let mut scales = vec![1.0; n];
+        if b.iter().any(|&v| v != 0.0) {
+            let log_scale = chol.solve(&b);
+            for &m in &members {
+                if m != reference {
+                    scales[m] = log_scale[slot[m]].exp();
+                }
+            }
+        }
+        // At anchor i, j reads anchor_i + theta. Its elapsed time since
+        // anchor j, scaled into reference seconds, is the difference between
+        // the two normalized anchor times, even when they are 0.8 s apart.
+        let delta = |e: &Edge| scales[e.j] * ((anchors[e.i] - anchors[e.j]) + e.theta);
+        b.fill(0.0);
+        for e in &used {
+            let rhs = delta(e) / e.var;
+            if e.i != reference {
+                b[slot[e.i]] += rhs;
+            }
+            if e.j != reference {
+                b[slot[e.j]] -= rhs;
+            }
+        }
         let c = chol.solve(&b);
-        let cov_c = chol.inverse();
         let corr = |m: usize| if m == reference { 0.0 } else { c[slot[m]] };
 
         // Robustness: with redundant edges, drop the single worst outlier and
@@ -223,7 +261,7 @@ pub fn normalize_with_rates(
                 if comp[e.i] != best {
                     continue;
                 }
-                let r = corr(e.i) - corr(e.j) - e.theta;
+                let r = corr(e.i) - corr(e.j) - delta(e);
                 let r2 = r * r / e.var;
                 if r2 > worst_r2 {
                     worst_r2 = r2;
@@ -244,33 +282,20 @@ pub fn normalize_with_rates(
         if sel.len() < 2 {
             return None;
         }
-        // Per-node rates relative to the reference: same normal equations,
-        // r_i - r_j = rate_ij (only needed when a node has later copies).
-        let mut b_rate = nalgebra::DVector::<f64>::zeros(k);
-        for e in &used {
-            let w = 1.0 / e.var;
-            if slot[e.i] != usize::MAX {
-                b_rate[slot[e.i]] += w * e.rate;
-            }
-            if slot[e.j] != usize::MAX {
-                b_rate[slot[e.j]] -= w * e.rate;
-            }
-        }
-        let r_sol = chol.solve(&b_rate);
-        let rate = |m: usize| if m == reference { 0.0 } else { r_sol[slot[m]] };
+        let cov_c = chol.inverse();
         let m = sel.len();
         let mut t = Vec::with_capacity(m);
         let mut cov = DMatrix::<f64>::zeros(m, m);
         for (r, &q) in sel.iter().enumerate() {
             let node = copies[q].node;
-            t.push(copies[q].s + corr(node) + rate(node) * (copies[q].s - s_first[node]));
+            t.push(anchors[reference] + (corr(node) + scales[node] * (copies[q].s - anchors[node])));
             for (cidx, &q2) in sel.iter().enumerate() {
                 let node2 = copies[q2].node;
                 if node != reference && node2 != reference {
                     cov[(r, cidx)] = cov_c[(slot[node], slot[node2])];
                 }
             }
-            cov[(r, r)] += nodes[node].jitter * nodes[node].jitter;
+            cov[(r, r)] += (scales[node] * nodes[node].jitter).powi(2);
         }
         return Some(Normalized { copies: sel, t, cov, edges: used.len(), dropped });
     }
@@ -349,7 +374,8 @@ pub fn clusters(norm: &Normalized, copies: &[Copy], nodes: &[Node], min: usize) 
                     return false;
                 }
                 let d = dist(&nodes[nm].pos, &nodes[nc].pos);
-                let sigma = (norm.cov[(m, m)] + norm.cov[(cand, cand)]).sqrt();
+                let variance = norm.cov[(m, m)] + norm.cov[(cand, cand)] - 2.0 * norm.cov[(m, cand)];
+                let sigma = variance.max(0.0).sqrt();
                 (norm.t[cand] - norm.t[m]).abs() <= (d * 1.05 + 1000.0) / C_AIR + 4.0 * sigma
             });
             if ok {
@@ -418,7 +444,7 @@ mod tests {
                 ts.iter().cloned().fold(f64::MIN, f64::max) - ts.iter().cloned().fold(f64::MAX, f64::min)
             }).collect()
         };
-        let fixed = normalize_with_rates(&nodes, &copies, |i, j| Some((theta(i, j, s_first[i]), var, rate(i, j)))).unwrap();
+        let fixed = normalize_with_rates(&nodes, &copies, &s_first, |i, j| Some((theta(i, j, s_first[i]), var, rate(i, j)))).unwrap();
         for (tx, d) in spread(&fixed).iter().enumerate() {
             assert!(*d < 1e-9, "transmission {tx}: copies {d:e} s apart after the rates");
         }
@@ -427,6 +453,37 @@ mod tests {
         let stale = normalize(&nodes, &copies, |i, j| Some((theta(i, j, s_first[i]), var))).unwrap();
         let d = spread(&stale);
         assert!(d[0] < 1e-9 && d[1] > 10e-6 && d[2] > 30e-6, "{d:?}");
+    }
+
+    #[test]
+    fn staggered_first_receptions_keep_consistent_clock_cycles() {
+        let nodes = [node(45.0, 9.0); 3];
+        let slopes = [1.0, 1.0 + 20e-6, 1.0 - 35e-6];
+        let offsets = [10.0, 2000.0, 41.0];
+        for order in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+            let clock = |i: usize, t| offsets[order[i]] + slopes[order[i]] * t;
+            let first = [100.0, 100.4, 100.8];
+            let anchors = std::array::from_fn::<_, 3, _>(|i| clock(i, first[i]));
+            let mut copies: Vec<_> = (0..3).map(|node| Copy { node, s: anchors[node] }).collect();
+            copies.extend((0..3).map(|node| Copy { node, s: clock(node, 101.0) }));
+            let edge = |i: usize, j: usize| {
+                let theta = clock(j, first[i]) - anchors[i];
+                Some((theta, (30e-9f64).powi(2), slopes[order[j]] / slopes[order[i]] - 1.0))
+            };
+            let norm = normalize_with_rates(&nodes, &copies, &anchors, edge).unwrap();
+            assert_eq!(norm.dropped, 0);
+            assert_eq!(norm.edges, 3);
+            for i in 3..6 {
+                assert!((norm.t[i] - norm.t[3]).abs() < 1e-9);
+            }
+            // Even with just one copy per node, the firsts can be from
+            // different transmissions. Their spacing still needs clock rates.
+            let singles = normalize_with_rates(&nodes, &copies[..3], &anchors, edge).unwrap();
+            for i in 0..3 {
+                let expected = (first[i] - first[2]) * slopes[order[2]];
+                assert!((singles.t[i] - singles.t[2] - expected).abs() < 1e-9);
+            }
+        }
     }
 
     #[test]
@@ -490,6 +547,20 @@ mod tests {
         let linked = |i: usize, j: usize| matches!((i, j), (0, 1) | (2, 3) | (2, 4) | (3, 4));
         let n = normalize(&nodes, &copies, |i, j| linked(i, j).then_some((0.0, 1e-14))).unwrap();
         assert_eq!(n.copies, vec![0, 1]);
+    }
+
+    #[test]
+    fn common_clock_noise_cancels_in_the_clustering_gate() {
+        let nodes = [node(45.0, 9.0); 2];
+        let copies = [Copy { node: 0, s: 0.0 }, Copy { node: 1, s: 15e-6 }];
+        let mut n = Normalized {
+            copies: vec![0, 1], t: vec![0.0, 15e-6],
+            cov: DMatrix::from_element(2, 2, 1e-10), edges: 1, dropped: 0,
+        };
+        assert!(clusters(&n, &copies, &nodes, 2).is_empty());
+        n.cov[(0, 1)] = 0.0;
+        n.cov[(1, 0)] = 0.0;
+        assert_eq!(clusters(&n, &copies, &nodes, 2), vec![vec![0, 1]]);
     }
 
     #[test]

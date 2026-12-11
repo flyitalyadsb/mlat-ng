@@ -81,7 +81,7 @@ fn sync(e: &mut Engine, a: RxKey, b: RxKey, tau: f64, n: usize, now: f64, jump_a
     for i in 0..n {
         let t = tau + i as f64 * 0.5;
         let (oa, ob) = (obs(e, a, t), obs(e, b, t));
-        let (ok, bad) = e.pair_update(b, &ob, oa, now + i as f64 * 0.5, (p, p));
+        let (ok, bad) = e.pair_update(b, &ob, oa, now + i as f64 * 0.5, [Some(p); 2]);
         tot = (tot.0 + ok, tot.1 + bad);
     }
     tot

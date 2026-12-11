@@ -712,7 +712,11 @@ impl Worker {
         let n = used.len();
         let published = if accepted {
             cx.fx.used.extend_from_slice(used);
-            let p = self.emit(icao, fix_used.as_ref(), n, sites, t, now, used, cx);
+            // With only one redundant site a bad timestamp can select a distant
+            // lobe with small chi2 and covariance. Let subsequent fixes confirm
+            // the track before publishing this geometry.
+            let standalone = fix_used.as_ref().filter(|_| sites + usize::from(alt.is_some()) >= 6);
+            let p = self.emit(icao, standalone, n, sites, t, now, used, cx);
             // Credit the receivers with a position that reached the map
             // (not the bench copies of ADS-B aircraft), for their page.
             let to_map = self.bench_out.is_none() || self.aircraft.get(&icao).is_none_or(|ac| now - ac.last_adsb >= 30.0);

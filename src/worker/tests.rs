@@ -31,3 +31,11 @@ fn dropping_the_fourth_site_cannot_start_a_track() {
     assert!(fx.used.is_empty());
     assert!(port.try_recv().is_err());
 }
+
+#[test]
+fn a_single_redundant_site_needs_track_confirmation() {
+    // The first fit is 12 km from truth with an estimated error of only 162 m.
+    let (worker, mut port, _) = cold_start(9.5);
+    assert!(worker.aircraft[&1].track.is_some());
+    assert!(port.try_recv().is_err());
+}

@@ -39,3 +39,20 @@ fn a_single_redundant_site_needs_track_confirmation() {
     assert!(worker.aircraft[&1].track.is_some());
     assert!(port.try_recv().is_err());
 }
+
+#[test]
+fn only_a_new_dated_tdoa_advances_the_two_site_window() {
+    let (out, _) = broadcast::channel(1);
+    let mut worker = Worker::new(Arc::new(Stats::default()), out);
+    worker.aircraft.entry(1).or_default();
+    let cx = Cx { alt_model: &AltModel::default(), coverage: &Coverage::default(), rx: &[], seeing: &[], fx: &mut Effects::default() };
+    let meas = [Meas { t: 0.0, rx: llh(45.0, 9.0, 100.0) }; 2];
+    let cov = DMatrix::from_diagonal_element(2, 2, 1e-12);
+    let height = Some((9000.0, 100.0));
+    let mut record = |t, alt| worker.two_site_record(1, &meas, &cov, alt, t, &[1, 2], &cx);
+    assert!(record(1000.0, height));
+    assert!(!record(1010.0, None));
+    assert!(!record(999.0, height));
+    assert!(record(1012.0, height));
+    assert_eq!(worker.aircraft[&1].two.iter().map(|r| r.t).collect::<Vec<_>>(), [999.0, 1000.0, 1012.0]);
+}

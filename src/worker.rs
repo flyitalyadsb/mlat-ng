@@ -687,9 +687,6 @@ impl Worker {
                 }
             }
         } else if n >= 2 && ctx.sites >= 2 {
-            if self.two_site != TwoSite::Off && ctx.sites == 2 && n == 2 {
-                self.two_site_record(icao, meas, cov, alt, ctx.t_clock.unwrap_or(t), used, cx);
-            }
             let ac = self.aircraft.get_mut(&icao).unwrap();
             if let Some(tr) = ac.track.as_mut() {
                 if t - tr.last_update() < 30.0 {
@@ -734,22 +731,31 @@ impl Worker {
             None
         };
         self.check_adsb(icao, n, t, now, fix_used.as_ref(), published, accepted, used, ctx, cx);
-        if self.two_site != TwoSite::Off && !can_fix {
-            self.two_site_try(icao, ctx.t_clock.unwrap_or(t), t, now, cx);
+        if self.two_site != TwoSite::Off && sites == 2 && n == 2 {
+            let epoch = ctx.t_clock.unwrap_or(t);
+            if self.two_site_record(icao, meas, cov, alt, epoch, used, cx) {
+                self.two_site_try(icao, epoch, t, now, cx);
+            }
         }
     }
 
-    /// Keep a 2-site TDOA (and who heard it) for the motion + coverage solve.
+    /// Keep a 2-site TDOA. Only a new window endpoint can trigger a fix.
     #[allow(clippy::too_many_arguments)]
-    fn two_site_record(&mut self, icao: u32, meas: &[Meas], cov: &DMatrix<f64>, alt: Option<(f64, f64)>, t: f64, used: &[RxKey], cx: &Cx) {
-        let Some((h, _)) = alt else { return };
+    fn two_site_record(&mut self, icao: u32, meas: &[Meas], cov: &DMatrix<f64>, alt: Option<(f64, f64)>, t: f64, used: &[RxKey], cx: &Cx) -> bool {
+        let Some((h, _)) = alt else { return false };
         let var = cov[(0, 0)] + cov[(1, 1)] - 2.0 * cov[(0, 1)];
         let sd = (var.max(0.0).sqrt() * C_AIR).max(30.0);
         let rec = Rec2 { t, off: [0.0; 2], ra: meas[0].rx, rb: meas[1].rx, d: (meas[1].t - meas[0].t) * C_AIR, sd, h };
         let covs: Vec<CovId> = used.iter().filter_map(|k| cx.rx(k).map(|r| r.cov)).collect();
         let ac = self.aircraft.get_mut(&icao).unwrap();
-        ac.two.push_back(rec);
-        while ac.two.front().is_some_and(|r| t - r.t > TWO_SITE_WINDOW) {
+        let latest = ac.two.back().map_or(t, |r| r.t.max(t));
+        if latest - t > TWO_SITE_WINDOW {
+            return false;
+        }
+        let fresh = ac.two.back().is_none_or(|r| r.t < t);
+        let i = ac.two.partition_point(|r| r.t <= t);
+        ac.two.insert(i, rec);
+        while ac.two.front().is_some_and(|r| latest - r.t > TWO_SITE_WINDOW) {
             ac.two.pop_front();
         }
         for c in covs {
@@ -757,6 +763,7 @@ impl Worker {
                 ac.two_heard.push(c);
             }
         }
+        fresh
     }
 
     /// Solve an aircraft that only two sites hear, from its recent 2-site

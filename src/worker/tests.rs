@@ -56,3 +56,20 @@ fn only_a_new_dated_tdoa_advances_the_two_site_window() {
     assert!(record(1012.0, height));
     assert_eq!(worker.aircraft[&1].two.iter().map(|r| r.t).collect::<Vec<_>>(), [999.0, 1000.0, 1012.0]);
 }
+
+#[test]
+fn heard_receivers_expire_with_their_two_site_observations() {
+    let (out, _) = broadcast::channel(1);
+    let mut w = Worker::new(Arc::new(Stats::default()), out);
+    w.aircraft.entry(1).or_default();
+    let refs = [1, 2, 3].map(|key| RxRef { key, cov: key, user: Arc::from("rx"), serve: None, tx: None });
+    let cx = Cx { alt_model: &AltModel::default(), coverage: &Coverage::default(), rx: &refs, seeing: &[], fx: &mut Effects::default() };
+    let meas = [Meas { t: 0.0, rx: llh(45.0, 9.0, 100.0) }; 2];
+    let cov = DMatrix::from_diagonal_element(2, 2, 1e-12);
+    for (t, pair) in [(1000.0, [1, 2]), (1010.0, [2, 3]), (1005.0, [2, 3]), (1001.0 + TWO_SITE_WINDOW, [2, 3])] {
+        w.two_site_record(1, &meas, &cov, Some((9000.0, 80.0)), t, &pair, &cx);
+    }
+    let heard = &w.aircraft[&1].two_heard;
+    assert_eq!(heard.len(), 2);
+    assert!(heard.iter().all(|&(id, t)| id != 1 && t == 1001.0 + TWO_SITE_WINDOW));
+}

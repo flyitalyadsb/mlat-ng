@@ -86,7 +86,7 @@ pub(crate) struct Aircraft {
     /// 2-site TDOAs of the last TWO_SITE_WINDOW seconds, the coverage ids of
     /// the receivers in them, and when a solve was last tried.
     two: VecDeque<Rec2>,
-    two_heard: Vec<CovId>,
+    two_heard: Vec<(CovId, f64)>,
     two_tried: f64,
 }
 
@@ -758,9 +758,12 @@ impl Worker {
         while ac.two.front().is_some_and(|r| latest - r.t > TWO_SITE_WINDOW) {
             ac.two.pop_front();
         }
+        ac.two_heard.retain(|&(_, heard)| latest - heard <= TWO_SITE_WINDOW);
         for c in covs {
-            if !ac.two_heard.contains(&c) {
-                ac.two_heard.push(c);
+            if let Some((_, heard)) = ac.two_heard.iter_mut().find(|(id, _)| *id == c) {
+                *heard = heard.max(t);
+            } else {
+                ac.two_heard.push((c, t));
             }
         }
         fresh
@@ -819,7 +822,7 @@ impl Worker {
         for (r, off) in recs.iter_mut().zip(twosite::offsets(&ts, &hist, t_last)) {
             r.off = off;
         }
-        let heard = ac.two_heard.clone();
+        let heard: Vec<CovId> = ac.two_heard.iter().filter(|(_, heard)| t - heard <= window).map(|&(id, _)| id).collect();
         // The aircraft's own ADS-B at the solution's time, both dated by the
         // receivers' clocks: interpolated, never extrapolated (adsb_hist).
         let truth = adsb_at(&ac.adsb_hist, t);

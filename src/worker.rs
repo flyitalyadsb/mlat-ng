@@ -167,8 +167,7 @@ pub(crate) struct HoldoutJob {
     pub frozen: Frozen,
     pub truth: Ecef,
     pub alt_ft: i32,
-    /// The altitude model's estimate at the truth, when the group was due.
-    pub alt_est: Option<f64>,
+    pub icao: u32,
     pub now: f64,
 }
 
@@ -463,7 +462,7 @@ impl Worker {
             let t_wall = first_wall + (normd.t[cl[0]] - t_first);
             let (meas, cov) = sub_problem(&normd, &cl, copies, nodes);
             let ac = self.aircraft.get(&icao).unwrap();
-            let at = rough_position(ac, &meas, t_wall);
+            let at = rough_position(Some(ac), &meas, t_wall);
             let alt = self.altitude_for(cx.alt_model, icao, ac, d.altitude_ft, now, at);
             let used_keys: Vec<RxKey> = cl.iter().map(|&i| keys[copies[normd.copies[i]].node]).collect();
             let sites = distinct_sites(&meas);
@@ -475,7 +474,7 @@ impl Worker {
 
     /// A due holdout group: multilaterated, then compared with its ADS-B.
     fn holdout(&mut self, job: HoldoutJob) {
-        let HoldoutJob { frozen: fz, truth, alt_ft, alt_est, now } = job;
+        let HoldoutJob { frozen: fz, truth, alt_ft, icao, now } = job;
         let Some(normd) = fz.normalize(&self.stats) else {
             self.stats.holdout_failed.fetch_add(1, Ordering::Relaxed);
             return;
@@ -486,7 +485,8 @@ impl Worker {
         };
         let (meas, cov) = sub_problem(&normd, &cl, &fz.copies, &fz.nodes);
         // Like any multilaterated aircraft: corrected by OTHER aircraft only.
-        let alt = Some(geo_from(alt_est, alt_ft, ALT_SIGMA_M, &self.stats));
+        let at = rough_position(self.aircraft.get(&icao), &meas, now);
+        let alt = Some(geo_constraint(&self.alt, &self.stats, Some(icao), alt_ft, ALT_SIGMA_M, at, now));
         let guesses = guesses(None, &meas, alt, now);
         match solver::solve(&SolveInput { meas: &meas, cov: &cov, alt, guesses: &guesses }) {
             Some(f) => {
@@ -1217,11 +1217,11 @@ fn send_batch(tx: &Option<std_mpsc::SyncSender<Vec<ToWorker>>>, buf: &mut Vec<To
 /// Roughly where an aircraft is, for the altitude model (whose field is
 /// smooth over ~100 km): its track, its last fix, else the centroid of
 /// the receivers that heard it.
-fn rough_position(ac: &Aircraft, meas: &[Meas], t: f64) -> Llh {
-    if let Some(tr) = ac.track.as_ref().filter(|tr| t - tr.last_update() < 60.0) {
+fn rough_position(ac: Option<&Aircraft>, meas: &[Meas], t: f64) -> Llh {
+    if let Some(tr) = ac.and_then(|a| a.track.as_ref()).filter(|tr| t - tr.last_update() < 60.0) {
         return ecef_to_llh(tr.predict(t).0);
     }
-    if let Some((p, _)) = ac.last_fix.filter(|&(_, ft)| t - ft < 120.0) {
+    if let Some((p, _)) = ac.and_then(|a| a.last_fix).filter(|&(_, ft)| t - ft < 120.0) {
         return ecef_to_llh(p);
     }
     let n = meas.len().max(1) as f64;

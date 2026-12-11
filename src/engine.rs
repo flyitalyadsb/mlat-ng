@@ -2329,13 +2329,9 @@ impl Engine {
         if keys.len() < 3 {
             return;
         }
-        // The model's estimate now; the worker turns it into the constraint
-        // (and counts it) only if the group normalises.
-        let at = ecef_to_llh(truth);
-        let alt_est = self.alt_model.estimate(at.lat, at.lon, alt_ft as f64, now, Some(icao));
         let frozen = self.freeze(keys, nodes, copies, now);
         let i = self.shard(icao);
-        self.workers.send(i, ToWorker::Holdout(HoldoutJob { frozen, truth, alt_ft, alt_est, now }));
+        self.workers.send(i, ToWorker::Holdout(HoldoutJob { frozen, truth, alt_ft, icao, now }));
     }
 
     // --------------------------------------------------------- maintenance --

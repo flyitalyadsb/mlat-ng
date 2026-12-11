@@ -456,6 +456,37 @@ mod tests {
     }
 
     #[test]
+    fn staggered_first_receptions_keep_consistent_clock_cycles() {
+        let nodes = [node(45.0, 9.0); 3];
+        let slopes = [1.0, 1.0 + 20e-6, 1.0 - 35e-6];
+        let offsets = [10.0, 2000.0, 41.0];
+        for order in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+            let clock = |i: usize, t| offsets[order[i]] + slopes[order[i]] * t;
+            let first = [100.0, 100.4, 100.8];
+            let anchors = std::array::from_fn::<_, 3, _>(|i| clock(i, first[i]));
+            let mut copies: Vec<_> = (0..3).map(|node| Copy { node, s: anchors[node] }).collect();
+            copies.extend((0..3).map(|node| Copy { node, s: clock(node, 101.0) }));
+            let edge = |i: usize, j: usize| {
+                let theta = clock(j, first[i]) - anchors[i];
+                Some((theta, (30e-9f64).powi(2), slopes[order[j]] / slopes[order[i]] - 1.0))
+            };
+            let norm = normalize_with_rates(&nodes, &copies, &anchors, edge).unwrap();
+            assert_eq!(norm.dropped, 0);
+            assert_eq!(norm.edges, 3);
+            for i in 3..6 {
+                assert!((norm.t[i] - norm.t[3]).abs() < 1e-9);
+            }
+            // Even with just one copy per node, the firsts can be from
+            // different transmissions. Their spacing still needs clock rates.
+            let singles = normalize_with_rates(&nodes, &copies[..3], &anchors, edge).unwrap();
+            for i in 0..3 {
+                let expected = (first[i] - first[2]) * slopes[order[2]];
+                assert!((singles.t[i] - singles.t[2] - expected).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn drops_an_inconsistent_edge() {
         let c = [0.0, 1.0, 2.0, 3.0, 4.0];
         let nodes: Vec<Node> = (0..5).map(|i| node(45.0, 9.0 + i as f64 * 0.2)).collect();

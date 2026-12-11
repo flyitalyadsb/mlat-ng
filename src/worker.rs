@@ -742,10 +742,10 @@ impl Worker {
     /// Keep a 2-site TDOA. Only a new window endpoint can trigger a fix.
     #[allow(clippy::too_many_arguments)]
     fn two_site_record(&mut self, icao: u32, meas: &[Meas], cov: &DMatrix<f64>, alt: Option<(f64, f64)>, t: f64, used: &[RxKey], cx: &Cx) -> bool {
-        let Some((h, _)) = alt else { return false };
+        let Some((h, height_sigma)) = alt else { return false };
         let var = cov[(0, 0)] + cov[(1, 1)] - 2.0 * cov[(0, 1)];
         let sd = (var.max(0.0).sqrt() * C_AIR).max(30.0);
-        let rec = Rec2 { t, off: [0.0; 2], ra: meas[0].rx, rb: meas[1].rx, d: (meas[1].t - meas[0].t) * C_AIR, sd, h };
+        let rec = Rec2 { t, off: [0.0; 2], ra: meas[0].rx, rb: meas[1].rx, d: (meas[1].t - meas[0].t) * C_AIR, sd, h, height_sigma };
         let covs: Vec<CovId> = used.iter().filter_map(|k| cx.rx(k).map(|r| r.cov)).collect();
         let ac = self.aircraft.get_mut(&icao).unwrap();
         let latest = ac.two.back().map_or(t, |r| r.t.max(t));
@@ -872,8 +872,7 @@ impl Worker {
         // the constraint it came from.
         let frame = Enu::at(sol.pos);
         let rot = Matrix3::from_fn(|i, j| frame.r[i][j]);
-        let var_h = sol.err_h * sol.err_h / 2.0;
-        let cov = rot.transpose() * Matrix3::from_diagonal(&Vector3::new(var_h, var_h, 100.0 * 100.0)) * rot;
+        let Some(cov) = sol.cov else { return };
         // Where it is at the track's (arrival-based) time.
         let dt = t_arr - t;
         let shift = rot.transpose() * Vector3::new(vel[0] * dt, vel[1] * dt, 0.0);

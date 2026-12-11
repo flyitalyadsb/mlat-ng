@@ -2221,7 +2221,7 @@ impl Engine {
             // the Mode C reading (altitude-constrained, 3+ receivers) and the
             // Mode A reading (free altitude, 4+ receivers).
             let mut candidates: Vec<(Fix, bool)> = Vec::new();
-            let centroid = worker::guesses(None, &meas, None, t);
+            let centroid = worker::PositionPrior::default().guesses(&meas, None);
             let at = ecef_to_llh(centroid[0]);
             if let Some(ft) = mac.altitude_ft {
                 let alt = Some(self.geo_constraint(None, ft, 100.0, at, now));

@@ -366,7 +366,7 @@ impl Worker {
             } else {
                 ac.squawk == Some(squawk)
             };
-            let d = dist(&tr.predict(t).0, &c.pos);
+            let d = dist(&tr.predict_position(t), &c.pos);
             if matches && d < 15e3 && best.is_none_or(|(bd, bi)| (d, *icao) < (bd, bi)) {
                 best = Some((d, *icao));
             }
@@ -462,12 +462,13 @@ impl Worker {
             let t_wall = first_wall + (normd.t[cl[0]] - t_first);
             let (meas, cov) = sub_problem(&normd, &cl, copies, nodes);
             let ac = self.aircraft.get(&icao).unwrap();
-            let at = rough_position(Some(ac), &meas, t_wall);
+            let prior = PositionPrior::at(Some(ac), t_wall);
+            let at = prior.rough_position(&meas);
             let alt = self.altitude_for(cx.alt_model, icao, ac, d.altitude_ft, now, at);
             let used_keys: Vec<RxKey> = cl.iter().map(|&i| keys[copies[normd.copies[i]].node]).collect();
             let sites = distinct_sites(&meas);
             let t_clock = t_rx.map(|t0| t0 + (normd.t[cl[0]] - t_first));
-            let ctx = GroupCtx { df: d.df, clusters: n_clusters, copies: copies_n, edges: normd.edges, dropped: normd.dropped, sites, t_clock };
+            let ctx = GroupCtx { prior, df: d.df, clusters: n_clusters, copies: copies_n, edges: normd.edges, dropped: normd.dropped, sites, t_clock };
             self.update_aircraft(icao, &meas, &cov, alt, t_wall, now, &used_keys, &ctx, cx);
         }
     }
@@ -485,9 +486,9 @@ impl Worker {
         };
         let (meas, cov) = sub_problem(&normd, &cl, &fz.copies, &fz.nodes);
         // Like any multilaterated aircraft: corrected by OTHER aircraft only.
-        let at = rough_position(self.aircraft.get(&icao), &meas, now);
+        let at = PositionPrior::at(self.aircraft.get(&icao), now).rough_position(&meas);
         let alt = Some(geo_constraint(&self.alt, &self.stats, Some(icao), alt_ft, ALT_SIGMA_M, at, now));
-        let guesses = guesses(None, &meas, alt, now);
+        let guesses = PositionPrior::default().guesses(&meas, alt);
         match solver::solve(&SolveInput { meas: &meas, cov: &cov, alt, guesses: &guesses }) {
             Some(f) => {
                 self.stats.holdout_solved.fetch_add(1, Ordering::Relaxed);
@@ -623,12 +624,12 @@ impl Worker {
         // as a TDOA update instead, where the track's prior picks the lobe.
         let sites_dof = ctx.sites as i32 + alt.is_some() as i32 - 4;
         let can_fix = sites_dof >= 1;
-        let guesses = guesses(self.aircraft.get(&icao), meas, alt, t);
         let mut sites = ctx.sites;
         let mut contributors = std::borrow::Cow::Borrowed(used);
         let mut accepted = false;
         let mut fix_used: Option<Fix> = None;
         if can_fix {
+            let guesses = ctx.prior.guesses(meas, alt);
             self.stats.solves.fetch_add(1, Ordering::Relaxed);
             if let Some(fix) = solver::solve(&SolveInput { meas, cov, alt, guesses: &guesses }) {
                 if fix.used.contains(&false) {
@@ -1223,40 +1224,39 @@ fn send_batch(tx: &Option<std_mpsc::SyncSender<Vec<ToWorker>>>, buf: &mut Vec<To
     tx.as_ref().unwrap().send(std::mem::replace(buf, Vec::with_capacity(BATCH))).expect("worker gone");
 }
 
-/// Roughly where an aircraft is, for the altitude model (whose field is
-/// smooth over ~100 km): its track, its last fix, else the centroid of
-/// the receivers that heard it.
-fn rough_position(ac: Option<&Aircraft>, meas: &[Meas], t: f64) -> Llh {
-    if let Some(tr) = ac.and_then(|a| a.track.as_ref()).filter(|tr| t - tr.last_update() < 60.0) {
-        return ecef_to_llh(tr.predict(t).0);
-    }
-    if let Some((p, _)) = ac.and_then(|a| a.last_fix).filter(|&(_, ft)| t - ft < 120.0) {
-        return ecef_to_llh(p);
-    }
-    let n = meas.len().max(1) as f64;
-    ecef_to_llh(meas.iter().fold([0.0; 3], |s, m| [s[0] + m.rx[0] / n, s[1] + m.rx[1] / n, s[2] + m.rx[2] / n]))
+#[derive(Default)]
+pub(crate) struct PositionPrior {
+    predicted: Option<Ecef>,
+    last_fix: Option<Ecef>,
 }
 
-pub(crate) fn guesses(ac: Option<&Aircraft>, meas: &[Meas], alt: Option<(f64, f64)>, t: f64) -> Vec<Ecef> {
-    let mut g = Vec::with_capacity(3);
-    if let Some(ac) = ac {
-        if let Some(tr) = &ac.track {
-            if t - tr.last_update() < 60.0 {
-                g.push(tr.predict(t).0);
-            }
-        }
-        if let Some((p, ft)) = ac.last_fix {
-            if t - ft < 120.0 {
-                g.push(p);
-            }
+impl PositionPrior {
+    fn at(ac: Option<&Aircraft>, t: f64) -> Self {
+        let Some(ac) = ac else { return Self::default() };
+        Self {
+            predicted: ac.track.as_ref().filter(|tr| t - tr.last_update() < 60.0).map(|tr| tr.predict_position(t)),
+            last_fix: ac.last_fix.filter(|&(_, ft)| t - ft < 120.0).map(|(pos, _)| pos),
         }
     }
+
+    fn rough_position(&self, meas: &[Meas]) -> Llh {
+        self.predicted.or(self.last_fix).map(ecef_to_llh).unwrap_or_else(|| centroid(meas))
+    }
+
+    pub(crate) fn guesses(&self, meas: &[Meas], alt: Option<(f64, f64)>) -> Vec<Ecef> {
+        let mut g = Vec::with_capacity(3);
+        g.extend(self.predicted);
+        g.extend(self.last_fix);
+        let mut center = centroid(meas);
+        center.alt = alt.map_or(9000.0, |(h, _)| h);
+        g.push(llh_to_ecef(center));
+        g
+    }
+}
+
+fn centroid(meas: &[Meas]) -> Llh {
     let n = meas.len() as f64;
-    let c = meas.iter().fold([0.0; 3], |s, m| [s[0] + m.rx[0] / n, s[1] + m.rx[1] / n, s[2] + m.rx[2] / n]);
-    let mut l = ecef_to_llh(c);
-    l.alt = alt.map(|a| a.0).unwrap_or(9000.0);
-    g.push(llh_to_ecef(l));
-    g
+    ecef_to_llh(meas.iter().fold([0.0; 3], |s, m| [s[0] + m.rx[0] / n, s[1] + m.rx[1] / n, s[2] + m.rx[2] / n]))
 }
 
 /// A barometric altitude as a constraint on height above the ellipsoid:
@@ -1285,6 +1285,7 @@ pub(crate) fn geo_from(est: Option<f64>, baro_ft: i32, sigma: f64, stats: &Stats
 
 /// Per-group facts carried into the per-cluster update, for diagnostics.
 struct GroupCtx {
+    prior: PositionPrior,
     /// distinct receiver sites in this update (receivers < 1 km apart = one)
     sites: usize,
     /// This update's time by the receivers' clocks (WallMap), when mapped.

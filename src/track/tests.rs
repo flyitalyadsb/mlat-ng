@@ -793,3 +793,19 @@ fn a_wrong_velocity_is_rejected() {
     assert_eq!(tr.update_velocity(f64::NAN, 0.0, 1.0, T_START + 31.0), Gate::Skipped);
     assert_eq!(tr.update_velocity(180.0, 150.0, 1.0, T_START + 31.0), Gate::Accepted);
 }
+
+#[test]
+fn position_only_prediction_matches_the_full_imm_mean() {
+    let mut g = Gauss::new(31);
+    let fl = Flight::at(45.0, 9.0, 10_000.0);
+    let mut tr = Track::new(&fix_at(&mut g, &fl.point(0.0, 0.0, 0.0), (100.0, 80.0), 50.0, 0.0), T_START);
+    for i in 1..25 {
+        let t = f64::from(i);
+        let f = fix_at(&mut g, &fl.point(180.0 * t, t * t, 0.0), (100.0, 80.0), 50.0, 0.0);
+        tr.update_fix(&f, T_START + t);
+        for dt in [-0.5, 0.0, 0.2, 9.0, 60.0, f64::NAN] {
+            let epoch = T_START + t + dt;
+            assert!(geo::dist(&tr.predict_position(epoch), &tr.predict(epoch).0) < 1e-7);
+        }
+    }
+}

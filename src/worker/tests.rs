@@ -18,7 +18,7 @@ fn cold_start(longitude: f64) -> (Worker, broadcast::Receiver<Arc<str>>, Effects
     worker.aircraft.entry(1).or_default();
     let mut fx = Effects::default();
     let mut cx = Cx { alt_model: &AltModel::default(), coverage: &Coverage::default(), rx: &[], seeing: &[], fx: &mut fx };
-    let ctx = GroupCtx { df: 4, clusters: 1, copies: 5, edges: 4, dropped: 0, sites: distinct_sites(&meas), t_clock: Some(1000.0) };
+    let ctx = GroupCtx { prior: PositionPrior::default(), df: 4, clusters: 1, copies: 5, edges: 4, dropped: 0, sites: distinct_sites(&meas), t_clock: Some(1000.0) };
     worker.update_aircraft(1, &meas, &cov, Some((9000.0, 80.0)), 1000.0, 1001.0, &[1,2,3,4,5], &ctx, &mut cx);
     (worker, port, fx)
 }

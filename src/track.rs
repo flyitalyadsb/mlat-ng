@@ -297,6 +297,18 @@ impl Track {
         self.t
     }
 
+    /// Mean position alone. Every IMM regime has the same constant-velocity
+    /// transition, so prediction commutes with averaging the regime means.
+    pub fn predict_position(&self, t: f64) -> Ecef {
+        let dt = t - self.t;
+        let dt = if dt.is_finite() { dt } else { 0.0 };
+        let mass = self.mu.iter().sum::<f64>();
+        let local = std::array::from_fn(|axis| {
+            self.models.iter().zip(self.mu).map(|(m, w)| w * (m.x[axis] + dt * m.x[axis + 3])).sum::<f64>() / mass
+        });
+        self.frame.to_ecef(&local)
+    }
+
     /// Predicted ECEF position and its 3x3 ECEF covariance at time t.
     pub fn predict(&self, t: f64) -> (Ecef, Matrix3<f64>) {
         let dt = t - self.t;
@@ -382,8 +394,7 @@ impl Track {
     }
 
     pub fn position(&self) -> Ecef {
-        let (x, _) = combine(&self.models, &self.mu);
-        self.frame.to_ecef(&[x[0], x[1], x[2]])
+        self.predict_position(self.t)
     }
 
     pub fn ground_speed_kt(&self) -> f64 {

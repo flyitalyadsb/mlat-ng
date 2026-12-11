@@ -241,10 +241,23 @@ pub fn solve(recs: &[Rec2], cov_cost: &dyn Fn(f64, f64) -> f64) -> Option<Soluti
     // Coarse grid on the timing.
     let k = (GRID_HALF / GRID_STEP) as i32;
     let mut grid: Vec<(f64, f64, f64)> = Vec::with_capacity(((2 * k + 1) * (2 * k + 1)) as usize);
+    let mut best_seen = f64::INFINITY;
     for i in -k..=k {
         for j in -k..=k {
             let (e, n) = (i as f64 * GRID_STEP, j as f64 * GRID_STEP);
-            grid.push((timing_cost(&f, recs, e, n), e, n));
+            let limit = best_seen + CANDIDATE_COST;
+            let mut cost = 0.0;
+            for record in recs {
+                cost += soft(residual(&f, record, e, n).0);
+                // Every remaining term is nonnegative. The final cutoff can only fall.
+                if cost > limit {
+                    break;
+                }
+            }
+            if cost <= limit {
+                best_seen = best_seen.min(cost);
+                grid.push((cost, e, n));
+            }
         }
     }
     let best_t = grid.iter().map(|g| g.0).fold(f64::INFINITY, f64::min);

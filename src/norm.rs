@@ -113,7 +113,12 @@ pub fn normalize(
     copies: &[Copy],
     mut edge: impl FnMut(usize, usize) -> Option<(f64, f64)>,
 ) -> Option<Normalized> {
-    normalize_with_rates(nodes, copies, |i, j| edge(i, j).map(|(theta, var)| (theta, var, 0.0)))
+    // A constant-offset edge is valid at any local time, including on bridges.
+    let mut anchors = vec![0.0; nodes.len()];
+    for c in copies {
+        anchors[c.node] = c.s;
+    }
+    normalize_with_rates(nodes, copies, &anchors, |i, j| edge(i, j).map(|(theta, var)| (theta, var, 0.0)))
 }
 
 /// As `normalize`, with `edge(i, j)` = (theta, var, rate), rate =
@@ -123,27 +128,21 @@ pub fn normalize(
 pub fn normalize_with_rates(
     nodes: &[Node],
     copies: &[Copy],
+    anchors: &[f64],
     mut edge: impl FnMut(usize, usize) -> Option<(f64, f64, f64)>,
 ) -> Option<Normalized> {
     let n = nodes.len();
-    if n < 2 || copies.len() < 2 {
+    if n < 2 || copies.len() < 2 || anchors.len() != n {
         return None;
     }
     let mut edges = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
             if let Some((theta, var, rate)) = edge(i, j) {
-                if var.is_finite() && var > 0.0 && theta.is_finite() && rate.is_finite() {
+                if var.is_finite() && var > 0.0 && theta.is_finite() && rate.is_finite() && rate > -1.0 {
                     edges.push(Edge { i, j, theta, var, rate });
                 }
             }
-        }
-    }
-    // Each node's first copy: where its edges were read.
-    let mut s_first = vec![f64::NAN; n];
-    for c in copies {
-        if s_first[c.node].is_nan() {
-            s_first[c.node] = c.s;
         }
     }
     let mut dropped = 0;
@@ -188,7 +187,8 @@ pub fn normalize_with_rates(
                 k += 1;
             }
         }
-        // Normal equations of c_i - c_j = theta_ij, c_ref = 0.
+        // The graph Laplacian serves both the relative clock slopes and the
+        // normalized times of the anchors. The reference anchors both solves.
         let mut a = DMatrix::<f64>::zeros(k, k);
         let mut b = nalgebra::DVector::<f64>::zeros(k);
         let used: Vec<&Edge> = edges.iter().filter(|e| comp[e.i] == best).collect();
@@ -197,11 +197,11 @@ pub fn normalize_with_rates(
             let (si, sj) = (slot[e.i], slot[e.j]);
             if si != usize::MAX {
                 a[(si, si)] += w;
-                b[si] += w * e.theta;
+                b[si] += w * e.rate.ln_1p();
             }
             if sj != usize::MAX {
                 a[(sj, sj)] += w;
-                b[sj] -= w * e.theta;
+                b[sj] -= w * e.rate.ln_1p();
             }
             if si != usize::MAX && sj != usize::MAX {
                 a[(si, sj)] -= w;
@@ -209,6 +209,22 @@ pub fn normalize_with_rates(
             }
         }
         let chol = a.clone().cholesky()?;
+        let log_scale = chol.solve(&b);
+        let scale = |m: usize| if m == reference { 1.0 } else { log_scale[slot[m]].exp() };
+        // At anchor i, j reads anchor_i + theta. Its elapsed time since
+        // anchor j, scaled into reference seconds, is the difference between
+        // the two normalized anchor times, even when they are 0.8 s apart.
+        let delta = |e: &Edge| scale(e.j) * ((anchors[e.i] - anchors[e.j]) + e.theta);
+        b.fill(0.0);
+        for e in &used {
+            let rhs = delta(e) / e.var;
+            if e.i != reference {
+                b[slot[e.i]] += rhs;
+            }
+            if e.j != reference {
+                b[slot[e.j]] -= rhs;
+            }
+        }
         let c = chol.solve(&b);
         let cov_c = chol.inverse();
         let corr = |m: usize| if m == reference { 0.0 } else { c[slot[m]] };
@@ -223,7 +239,7 @@ pub fn normalize_with_rates(
                 if comp[e.i] != best {
                     continue;
                 }
-                let r = corr(e.i) - corr(e.j) - e.theta;
+                let r = corr(e.i) - corr(e.j) - delta(e);
                 let r2 = r * r / e.var;
                 if r2 > worst_r2 {
                     worst_r2 = r2;
@@ -244,33 +260,19 @@ pub fn normalize_with_rates(
         if sel.len() < 2 {
             return None;
         }
-        // Per-node rates relative to the reference: same normal equations,
-        // r_i - r_j = rate_ij (only needed when a node has later copies).
-        let mut b_rate = nalgebra::DVector::<f64>::zeros(k);
-        for e in &used {
-            let w = 1.0 / e.var;
-            if slot[e.i] != usize::MAX {
-                b_rate[slot[e.i]] += w * e.rate;
-            }
-            if slot[e.j] != usize::MAX {
-                b_rate[slot[e.j]] -= w * e.rate;
-            }
-        }
-        let r_sol = chol.solve(&b_rate);
-        let rate = |m: usize| if m == reference { 0.0 } else { r_sol[slot[m]] };
         let m = sel.len();
         let mut t = Vec::with_capacity(m);
         let mut cov = DMatrix::<f64>::zeros(m, m);
         for (r, &q) in sel.iter().enumerate() {
             let node = copies[q].node;
-            t.push(copies[q].s + corr(node) + rate(node) * (copies[q].s - s_first[node]));
+            t.push(anchors[reference] + (corr(node) + scale(node) * (copies[q].s - anchors[node])));
             for (cidx, &q2) in sel.iter().enumerate() {
                 let node2 = copies[q2].node;
                 if node != reference && node2 != reference {
                     cov[(r, cidx)] = cov_c[(slot[node], slot[node2])];
                 }
             }
-            cov[(r, r)] += nodes[node].jitter * nodes[node].jitter;
+            cov[(r, r)] += (scale(node) * nodes[node].jitter).powi(2);
         }
         return Some(Normalized { copies: sel, t, cov, edges: used.len(), dropped });
     }
@@ -419,7 +421,7 @@ mod tests {
                 ts.iter().cloned().fold(f64::MIN, f64::max) - ts.iter().cloned().fold(f64::MAX, f64::min)
             }).collect()
         };
-        let fixed = normalize_with_rates(&nodes, &copies, |i, j| Some((theta(i, j, s_first[i]), var, rate(i, j)))).unwrap();
+        let fixed = normalize_with_rates(&nodes, &copies, &s_first, |i, j| Some((theta(i, j, s_first[i]), var, rate(i, j)))).unwrap();
         for (tx, d) in spread(&fixed).iter().enumerate() {
             assert!(*d < 1e-9, "transmission {tx}: copies {d:e} s apart after the rates");
         }

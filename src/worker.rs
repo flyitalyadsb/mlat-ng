@@ -112,6 +112,8 @@ pub(crate) struct Frozen {
     pub copies: Vec<Copy>,
     /// Members then bridges (only when bridged).
     pub nodes_all: Option<Vec<Node>>,
+    /// Local clock reading at which each node’s outgoing edges were evaluated.
+    pub anchors: Vec<f64>,
     /// Edge (i, j), i < j, at `i * n + j`, n = all nodes: (theta, var, rate).
     pub edges: Vec<Option<(f64, f64, f64)>>,
     /// Members' clock-graph components (for the bridging counters).
@@ -122,10 +124,10 @@ impl Frozen {
     pub fn normalize(&self, stats: &Stats) -> Option<norm::Normalized> {
         let Some(nodes_all) = &self.nodes_all else {
             let n = self.nodes.len();
-            return norm::normalize_with_rates(&self.nodes, &self.copies, |i, j| self.edges[i * n + j]);
+            return norm::normalize_with_rates(&self.nodes, &self.copies, &self.anchors, |i, j| self.edges[i * n + j]);
         };
         let n = nodes_all.len();
-        let normd = norm::normalize_with_rates(nodes_all, &self.copies, |i, j| self.edges[i * n + j])?;
+        let normd = norm::normalize_with_rates(nodes_all, &self.copies, &self.anchors, |i, j| self.edges[i * n + j])?;
         let mut per_comp: HashMap<usize, usize> = HashMap::default();
         for c in &self.copies {
             *per_comp.entry(self.comp[c.node]).or_default() += 1;

@@ -1998,10 +1998,11 @@ impl Engine {
             let (th, v) = m.predict(s_of[i]);
             (th, v, m.rate())
         } else {
-            // model is s_i - s_j at j's time; flip it (the rate to first order:
-            // d(-theta_ji)/ds_i = -rate_ji * ds_j/ds_i, and ds_j/ds_i - 1 ~ 1e-5)
-            let (th, v) = m.predict(s_of[j]);
-            (-th, v, -m.rate())
+            // Invert j -> i at i's specified anchor, even if j first heard
+            // a different transmission. Scale the variance into j's units.
+            let (th, v) = m.predict(m.a_time_at(s_of[i]));
+            let slope = 1.0 + m.rate();
+            (-th, v / slope.powi(2), -m.rate() / slope)
         };
         if var.sqrt() > crate::clock::MAX_SIGMA {
             return None;
@@ -2047,9 +2048,9 @@ impl Engine {
             }
         }
         let bridges = norm::choose_bridges(&comp, links, MAX_BRIDGES);
-        let unbridged = |keys, nodes, copies, cache, comp| Frozen { keys, nodes, copies, nodes_all: None, edges: cache, comp };
+        let unbridged = |keys, nodes, copies, cache, comp, anchors| Frozen { keys, nodes, copies, nodes_all: None, edges: cache, comp, anchors };
         if bridges.is_empty() {
-            return unbridged(keys, nodes, copies, cache, comp);
+            return unbridged(keys, nodes, copies, cache, comp, s_of);
         }
         let mut keys_all = keys.to_vec();
         let mut nodes_all = nodes.to_vec();
@@ -2068,7 +2069,7 @@ impl Engine {
             s_of.push(s_b);
         }
         if keys_all.len() == k {
-            return unbridged(keys, nodes, copies, cache, comp);
+            return unbridged(keys, nodes, copies, cache, comp, s_of);
         }
         // normalize asks for every i < j: member pairs from the cache, the
         // rest now.
@@ -2079,7 +2080,7 @@ impl Engine {
                 edges[i * n + j] = if j < k { cache[i * k + j] } else { self.edge(&keys_all, &s_of, i, j, now) };
             }
         }
-        Frozen { keys, nodes, copies, nodes_all: Some(nodes_all), edges, comp }
+        Frozen { keys, nodes, copies, nodes_all: Some(nodes_all), edges, comp, anchors: s_of }
     }
 
     fn normalize(&self, keys: &[RxKey], nodes: &[Node], copies: &[Copy], now: f64) -> Option<norm::Normalized> {
@@ -2799,6 +2800,30 @@ mod tests {
         assert!(sigma < 100.0, "{sigma}");
         assert_eq!(e.stats.alt_geo_fallback.load(Ordering::Relaxed), 1);
         assert_eq!(e.stats.alt_geo_corrected.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn missing_first_copy_is_independent_of_receiver_key_order() {
+        let mut e = engine();
+        let a = add_rx(&mut e, 1, 9.0);
+        let b = add_rx(&mut e, 2, 9.3);
+        let (lo, hi) = pair_key(a, b);
+        let offset = |t: f64| 3.25 + 20e-6 * t;
+        let mut model = PairModel::new(ClockType::Dump1090, ClockType::Dump1090, 0);
+        for i in 0..100 {
+            let t = 1000.0 + i as f64;
+            model.observe(t, offset(t), t);
+        }
+        e.pairs.insert((lo, hi), model);
+        for early in [lo, hi] {
+            let other = if early == lo { hi } else { lo };
+            let clock = |k, t| if k == lo { t } else { t + offset(t) };
+            let copies = vec![(early, clock(early, 1100.0)), (early, clock(early, 1100.8)), (other, clock(other, 1100.8))];
+            let group = Group { first_wall: 1101.0, copies, truth: None };
+            let (keys, nodes, copies) = e.build(&group);
+            let norm = e.normalize(&keys, &nodes, &copies, 1101.0).unwrap();
+            assert!((norm.t[1] - norm.t[2]).abs() < 1e-9, "{:?}", norm.t);
+        }
     }
 
     #[test]

@@ -152,6 +152,21 @@ pub fn normalize_with_rates(
     for c in copies {
         has_copy[c.node] = true;
     }
+    // A single pair already supplies the complete affine map into node 1.
+    // Its offset uncertainty is shared by every copy converted from node 0.
+    if n == 2 && has_copy[0] && has_copy[1] {
+        let e = edges.first()?;
+        let slope = 1.0 + e.rate;
+        let t = copies.iter().map(|c| {
+            if c.node == 0 { anchors[0] + e.theta + slope * (c.s - anchors[0]) } else { c.s }
+        }).collect();
+        let cov = DMatrix::from_fn(copies.len(), copies.len(), |i, j| {
+            let shared = if copies[i].node == 0 && copies[j].node == 0 { e.var } else { 0.0 };
+            let jitter = if copies[i].node == 0 { slope * nodes[0].jitter } else { nodes[1].jitter };
+            shared + if i == j { jitter * jitter } else { 0.0 }
+        });
+        return Some(Normalized { copies: (0..copies.len()).collect(), t, cov, edges: 1, dropped: 0 });
+    }
     loop {
         if edges.is_empty() {
             return None;
@@ -195,26 +210,34 @@ pub fn normalize_with_rates(
         for e in &used {
             let w = 1.0 / e.var;
             let (si, sj) = (slot[e.i], slot[e.j]);
+            let rate_rhs = w * e.rate.ln_1p();
             if si != usize::MAX {
                 a[(si, si)] += w;
-                b[si] += w * e.rate.ln_1p();
+                b[si] += rate_rhs;
             }
             if sj != usize::MAX {
                 a[(sj, sj)] += w;
-                b[sj] -= w * e.rate.ln_1p();
+                b[sj] -= rate_rhs;
             }
             if si != usize::MAX && sj != usize::MAX {
                 a[(si, sj)] -= w;
                 a[(sj, si)] -= w;
             }
         }
-        let chol = a.clone().cholesky()?;
-        let log_scale = chol.solve(&b);
-        let scale = |m: usize| if m == reference { 1.0 } else { log_scale[slot[m]].exp() };
+        let chol = a.cholesky()?;
+        let mut scales = vec![1.0; n];
+        if b.iter().any(|&v| v != 0.0) {
+            let log_scale = chol.solve(&b);
+            for &m in &members {
+                if m != reference {
+                    scales[m] = log_scale[slot[m]].exp();
+                }
+            }
+        }
         // At anchor i, j reads anchor_i + theta. Its elapsed time since
         // anchor j, scaled into reference seconds, is the difference between
         // the two normalized anchor times, even when they are 0.8 s apart.
-        let delta = |e: &Edge| scale(e.j) * ((anchors[e.i] - anchors[e.j]) + e.theta);
+        let delta = |e: &Edge| scales[e.j] * ((anchors[e.i] - anchors[e.j]) + e.theta);
         b.fill(0.0);
         for e in &used {
             let rhs = delta(e) / e.var;
@@ -226,7 +249,6 @@ pub fn normalize_with_rates(
             }
         }
         let c = chol.solve(&b);
-        let cov_c = chol.inverse();
         let corr = |m: usize| if m == reference { 0.0 } else { c[slot[m]] };
 
         // Robustness: with redundant edges, drop the single worst outlier and
@@ -260,19 +282,20 @@ pub fn normalize_with_rates(
         if sel.len() < 2 {
             return None;
         }
+        let cov_c = chol.inverse();
         let m = sel.len();
         let mut t = Vec::with_capacity(m);
         let mut cov = DMatrix::<f64>::zeros(m, m);
         for (r, &q) in sel.iter().enumerate() {
             let node = copies[q].node;
-            t.push(anchors[reference] + (corr(node) + scale(node) * (copies[q].s - anchors[node])));
+            t.push(anchors[reference] + (corr(node) + scales[node] * (copies[q].s - anchors[node])));
             for (cidx, &q2) in sel.iter().enumerate() {
                 let node2 = copies[q2].node;
                 if node != reference && node2 != reference {
                     cov[(r, cidx)] = cov_c[(slot[node], slot[node2])];
                 }
             }
-            cov[(r, r)] += (scale(node) * nodes[node].jitter).powi(2);
+            cov[(r, r)] += (scales[node] * nodes[node].jitter).powi(2);
         }
         return Some(Normalized { copies: sel, t, cov, edges: used.len(), dropped });
     }

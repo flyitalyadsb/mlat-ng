@@ -349,7 +349,8 @@ pub fn clusters(norm: &Normalized, copies: &[Copy], nodes: &[Node], min: usize) 
                     return false;
                 }
                 let d = dist(&nodes[nm].pos, &nodes[nc].pos);
-                let sigma = (norm.cov[(m, m)] + norm.cov[(cand, cand)]).sqrt();
+                let variance = norm.cov[(m, m)] + norm.cov[(cand, cand)] - 2.0 * norm.cov[(m, cand)];
+                let sigma = variance.max(0.0).sqrt();
                 (norm.t[cand] - norm.t[m]).abs() <= (d * 1.05 + 1000.0) / C_AIR + 4.0 * sigma
             });
             if ok {
@@ -490,6 +491,20 @@ mod tests {
         let linked = |i: usize, j: usize| matches!((i, j), (0, 1) | (2, 3) | (2, 4) | (3, 4));
         let n = normalize(&nodes, &copies, |i, j| linked(i, j).then_some((0.0, 1e-14))).unwrap();
         assert_eq!(n.copies, vec![0, 1]);
+    }
+
+    #[test]
+    fn common_clock_noise_cancels_in_the_clustering_gate() {
+        let nodes = [node(45.0, 9.0); 2];
+        let copies = [Copy { node: 0, s: 0.0 }, Copy { node: 1, s: 15e-6 }];
+        let mut n = Normalized {
+            copies: vec![0, 1], t: vec![0.0, 15e-6],
+            cov: DMatrix::from_element(2, 2, 1e-10), edges: 1, dropped: 0,
+        };
+        assert!(clusters(&n, &copies, &nodes, 2).is_empty());
+        n.cov[(0, 1)] = 0.0;
+        n.cov[(1, 0)] = 0.0;
+        assert_eq!(clusters(&n, &copies, &nodes, 2), vec![vec![0, 1]]);
     }
 
     #[test]

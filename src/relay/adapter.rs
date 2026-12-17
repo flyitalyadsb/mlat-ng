@@ -20,7 +20,10 @@
 //!   `bench_every` ADS-B aircraft from their non-DF17 replies only;
 //! - GeoBaro, an aircraft's geometric-minus-baro altitude from its ADS-B
 //!   velocity messages, for the engine's altitude model (altmodel.rs): once
-//!   per aircraft per `GEO_BARO_EVERY` seconds, or when it changes.
+//!   per aircraft per `GEO_BARO_EVERY` seconds, or when it changes;
+//! - Timing, a connected receiver's GPS timing claim from the registry
+//!   (registry.rs), at every refresh while it has one and once when it is
+//!   gone; the claim it had at connect goes with the Connect.
 
 use crate::hashing::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,6 +131,8 @@ struct RxState {
     unsent_seen: Vec<u32>,
     /// wall times of recent timestamp jumps
     jumps: std::collections::VecDeque<f64>,
+    /// The engine was last told it has GPS timing (so a None must follow).
+    abs_sent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +185,11 @@ impl Adapter {
                 if moved && rx.phase == Phase::Live {
                     out.push(Event::PositionUpdate { conn: rx.conn, lat: r.lat, lon: r.lon, alt: r.alt });
                 }
+            }
+            // GPS timing holds for seconds: renewed at every refresh.
+            if let Some(rx) = self.rxs.get_mut(&k).filter(|rx| rx.phase == Phase::Live && (r.abs.is_some() || rx.abs_sent)) {
+                rx.abs_sent = r.abs.is_some();
+                out.push(Event::Timing { conn: rx.conn, abs: r.abs });
             }
             self.registry.insert(k, r);
         }
@@ -254,6 +264,7 @@ impl Adapter {
                     seen: HashMap::default(),
                     unsent_seen: Vec::new(),
                     jumps: std::collections::VecDeque::new(),
+                    abs_sent: false,
                 },
             );
         }
@@ -344,6 +355,7 @@ impl Adapter {
             }
             Next::Connect(conn) => {
                 let reg = &self.registry[&f.rid];
+                self.rxs.get_mut(&f.rid).unwrap().abs_sent = reg.abs.is_some();
                 out.push(Event::Connect {
                     conn,
                     info: ReceiverInfo {
@@ -363,6 +375,7 @@ impl Adapter {
                         connection: String::new(),
                         msgs: Default::default(),
                         serve: None,
+                        abs: reg.abs,
                     },
                     tx: self.tx.clone(),
                 });

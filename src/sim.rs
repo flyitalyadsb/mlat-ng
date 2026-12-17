@@ -267,6 +267,7 @@ fn run_sim_with(seed: u64, n_rx: usize, jitter: f64, duration: f64, modeac: bool
             connection: String::new(),
             msgs: Default::default(),
             serve: None,
+            abs: None,
         }
     };
     for i in 0..rxs.len() {
@@ -617,7 +618,7 @@ fn run_feed_sim(seed: u64, n_rx: usize, forward_p: f64, duration: f64) -> (Score
         .enumerate()
         .map(|(i, r)| {
             let l = ecef_to_llh(r.pos);
-            (0x1000 + i as u64, Receiver { user: format!("rx{i}"), lat: l.lat, lon: l.lon, alt: l.alt, clock: ClockType::Dump1090, privacy: false })
+            (0x1000 + i as u64, Receiver { user: format!("rx{i}"), lat: l.lat, lon: l.lon, alt: l.alt, clock: ClockType::Dump1090, privacy: false, abs: None })
         })
         .collect();
 
@@ -744,3 +745,5 @@ fn feed_path_multilaterates_without_mlat_client() {
     assert!(m50 < 150.0 && m90 < 600.0, "Mode-S-only p50 {m50:.0} p90 {m90:.0}");
     assert!(b50 < 150.0, "bench p50 {b50:.0}");
 }
+
+mod abs;

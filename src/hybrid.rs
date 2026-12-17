@@ -14,6 +14,10 @@
 //!   reaches the engine once. ClockReset counts only from the owner.
 //! - Seen/Lost/RateReport come from the owner's input only: two inputs
 //!   reporting the same aircraft set would otherwise undo each other's Lost.
+//! - The feed receiver's GPS timing (Timing, and the claim in its Connect)
+//!   is the receiver's whichever input owns the key: the owner is kept in
+//!   step with the feed's latest claim, a withdrawn one (None) included,
+//!   across handovers too.
 //! - When the owner disconnects and the other input is still there, the other
 //!   one takes over with its own Connect (the engine re-syncs its clock).
 //! - Connections without a usable UUID, and a second mlat-client with a key
@@ -40,7 +44,7 @@ use tokio::sync::mpsc;
 
 use crate::engine::fxhash;
 use crate::relay::registry::key_of_uuid;
-use crate::types::{ConnId, Event, ReceiverInfo, ToClient};
+use crate::types::{AbsTime, ConnId, Event, ReceiverInfo, ToClient};
 
 /// Recent copies kept per receiver for de-duplication, in counter ticks of a
 /// 12 MHz clock (other clocks keep proportionally less time, still seconds).
@@ -107,6 +111,10 @@ struct Slot {
     seen: HashSet<(u64, u64)>,
     order: VecDeque<(u64, (u64, u64))>,
     newest: u64,
+    /// The feed receiver's latest GPS timing, and what the engine holds
+    /// for the owner (its Connect's, then every Timing sent to it).
+    abs: Option<AbsTime>,
+    owner_abs: Option<AbsTime>,
 }
 
 impl Slot {
@@ -140,6 +148,25 @@ impl Slot {
         self.seen.clear();
         self.order.clear();
         self.newest = 0;
+    }
+
+    /// The owner's Connect, which brings its own claim to the engine.
+    fn connect_owner(&mut self, s: Src, out: &mut Vec<Event>) {
+        if let Some(side) = self.side(s) {
+            out.push(connect(side));
+            self.owner_abs = side.info.abs;
+        }
+    }
+
+    /// The feed's latest GPS timing to the owner, unless the engine holds
+    /// that very claim for it already; None (withdrawn, or the feed gone)
+    /// included.
+    fn pass_abs(&mut self, out: &mut Vec<Event>) {
+        let Some((owner, _)) = self.owner else { return };
+        if self.abs != self.owner_abs {
+            out.push(Event::Timing { conn: owner, abs: self.abs });
+            self.owner_abs = self.abs;
+        }
     }
 }
 
@@ -191,27 +218,33 @@ impl Router {
             return;
         }
         self.conn_key.insert(side.conn, (key, src));
-        match (slot.owner, src) {
-            (None, _) => {
-                slot.owner = Some((side.conn, src));
-                out.push(connect(&side));
-            }
+        if src == Src::Feed {
+            slot.abs = side.info.abs;
+        }
+        let owns = match (slot.owner, src) {
+            (None, _) => true,
             (Some((fc, o)), _) if src.rank() > o.rank() => {
                 // The client takes over (the served one from its shadow
                 // copy too): it can be sent requests and results.
                 out.push(Event::Disconnect { conn: fc });
-                slot.owner = Some((side.conn, src));
                 slot.forget();
-                out.push(connect(&side));
                 self.stats.handovers.fetch_add(1, Ordering::Relaxed);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if owns {
+            slot.owner = Some((side.conn, src));
         }
         match src {
             Src::Client => slot.client = Some(side),
             Src::Feed => slot.feed = Some(side),
             Src::Serve => slot.serve = Some(side),
         }
+        if owns {
+            slot.connect_owner(src, out);
+        }
+        slot.pass_abs(out);
     }
 
     fn on_disconnect(&mut self, conn: ConnId, out: &mut Vec<Event>) {
@@ -226,7 +259,12 @@ impl Router {
         let Some(slot) = self.slots.get_mut(&key) else { return };
         match src {
             Src::Client => slot.client = None,
-            Src::Feed => slot.feed = None,
+            Src::Feed => {
+                slot.feed = None;
+                // Its timing goes with it (a feed receiver is dropped for
+                // jumping timestamps, too).
+                slot.abs = None;
+            }
             Src::Serve => slot.serve = None,
         }
         if slot.owner.map(|o| o.0) == Some(conn) {
@@ -234,13 +272,14 @@ impl Router {
             slot.owner = None;
             slot.forget();
             // The best input left takes over.
-            let next = [Src::Serve, Src::Client, Src::Feed].into_iter().find_map(|o| slot.side(o).map(|s| (o, s.conn, connect(s))));
-            if let Some((other, c, ev)) = next {
+            let next = [Src::Serve, Src::Client, Src::Feed].into_iter().find_map(|o| slot.side(o).map(|s| (o, s.conn)));
+            if let Some((other, c)) = next {
                 slot.owner = Some((c, other));
-                out.push(ev);
+                slot.connect_owner(other, out);
                 self.stats.handovers.fetch_add(1, Ordering::Relaxed);
             }
         }
+        slot.pass_abs(out);
         if slot.client.is_none() && slot.feed.is_none() && slot.serve.is_none() {
             self.slots.remove(&key);
         }
@@ -254,7 +293,8 @@ impl Router {
             | Event::Lost { conn, .. }
             | Event::RateReport { conn, .. }
             | Event::ClockReset { conn, .. }
-            | Event::PositionUpdate { conn, .. } => *conn,
+            | Event::PositionUpdate { conn, .. }
+            | Event::Timing { conn, .. } => *conn,
             _ => return,
         };
         let Some(&(key, src)) = self.conn_key.get(&conn) else {
@@ -307,6 +347,13 @@ impl Router {
                 }
             }
             Event::PositionUpdate { lat, lon, alt, .. } => out.push(Event::PositionUpdate { conn: owner, lat, lon, alt }),
+            Event::Timing { abs, .. } => {
+                if src == Src::Feed {
+                    slot.abs = abs;
+                }
+                out.push(Event::Timing { conn: owner, abs });
+                slot.owner_abs = abs;
+            }
             ev if from_owner => out.push(ev),
             _ => {
                 st.secondary_dropped.fetch_add(1, Ordering::Relaxed);

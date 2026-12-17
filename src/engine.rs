@@ -36,6 +36,9 @@
 //! Normalisation may route through up to `MAX_BRIDGES` receivers outside the
 //! group when the group's own clock graph is disconnected (norm.rs explains
 //! why only then).
+//!
+//! With `--abs-time`, two GPS-timed receivers get a known clock edge instead
+//! of (or without) an estimated one (abstime.rs).
 
 use crate::hashing::{HashMap, HashSet};
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::abstime::{self, AbsNode, BoardMark, PairCheck};
 use crate::altmodel::AltModel;
 use crate::clock::{band_of, receiver_noise_scale, Outcome, PairModel, PAIR_BUDGET};
 use crate::coverage::{self, CovId, Coverage};
@@ -57,7 +61,7 @@ use crate::output::{sbs_line, SbsFix};
 use crate::solver::{self, Fix, SolveInput};
 use crate::survey::{self, Survey};
 use crate::track::{Gate, Track};
-use crate::types::{ConnId, Event, ReceiverInfo, ToClient};
+use crate::types::{AbsTime, ConnId, Event, ReceiverInfo, ToClient};
 use crate::worker::{self, AdsbUpdate, Effects, Frozen, GroupJob, HoldoutJob, ModeAcCand, Pool, RxRef, ToWorker, Worker};
 
 /// Aircraft-to-receiver range beyond which a sync point is not used (radio
@@ -180,6 +184,8 @@ struct Rx {
     mlat_interest: HashSet<u32>,
     /// `info.msgs` and the time at the last clients.json (its message_rate).
     msgs_mark: (u64, f64),
+    /// Its GPS timing (`Event::Timing`), read only with `--abs-time`.
+    abs: Option<AbsTime>,
 }
 
 /// What a resumed receiver keeps from its previous connection only until its
@@ -503,6 +509,22 @@ pub struct Stats {
     /// (cluster-internal: identities, corrections relative to declared
     /// positions).
     pub survey_json: Mutex<String>,
+    /// `--abs-time` (abstime.rs): known clock edges offered to normalisation,
+    /// cross-check comparisons and those beyond the limit, pairs turned
+    /// suspect; gauges (every housekeeping): receivers with valid GPS timing,
+    /// GPS-GPS pairs checked, suspect ones.
+    pub abs_edges: AtomicU64,
+    pub abs_checks: AtomicU64,
+    pub abs_checks_over: AtomicU64,
+    pub abs_suspect_events: AtomicU64,
+    pub abs_receivers: AtomicU64,
+    pub abs_pairs: AtomicU64,
+    pub abs_pairs_suspect: AtomicU64,
+    /// Boards excluded from known edges (gauge), and exclusions so far.
+    pub abs_boards_suspect: AtomicU64,
+    pub abs_board_events: AtomicU64,
+    /// `/abs.json`: the GPS-GPS pairs' cross-check (cluster-internal).
+    pub abs_json: Mutex<String>,
 }
 
 #[derive(Default, Clone, serde::Serialize)]
@@ -662,6 +684,16 @@ pub struct Engine {
     /// The coverage snapshot the workers' 2-site path reads (its period).
     cov_epoch: Option<i64>,
     threads: bool,
+    /// Known clock edges between GPS-timed receivers (abstime.rs).
+    abs_time: bool,
+    /// Their cross-check, by (lower, higher) coverage identity.
+    abs_pairs: HashMap<(CovId, CovId), PairCheck>,
+    /// Boards excluded from known edges (abstime::board_suspect).
+    abs_boards: HashMap<CovId, BoardMark>,
+    /// Suspect pairs and boards changed since they were last saved.
+    abs_dirty: bool,
+    abs_saved: f64,
+    abs_writer: crate::persist::Writer,
 }
 
 /// The 2-site path reads coverage maps as of the last multiple of this
@@ -721,6 +753,7 @@ impl Engine {
     pub fn new(cfg: EngineConfig, stats: Arc<Stats>, out: broadcast::Sender<Arc<str>>) -> Engine {
         stats.snapshot.lock().unwrap().started = unix_now();
         *stats.clients_json.lock().unwrap() = "{}".into();
+        *stats.abs_json.lock().unwrap() = r#"{"enabled":false}"#.into();
         let workers = Pool::new(vec![Worker::new(stats.clone(), out.clone())]);
         let (coverage, cov_shared) = CovHandle::new(Coverage::default());
         Engine {
@@ -770,6 +803,12 @@ impl Engine {
             workers,
             cov_epoch: None,
             threads: false,
+            abs_time: false,
+            abs_pairs: HashMap::default(),
+            abs_boards: HashMap::default(),
+            abs_dirty: false,
+            abs_saved: 0.0,
+            abs_writer: crate::persist::Writer::default(),
         }
     }
 
@@ -926,6 +965,7 @@ impl Engine {
             Err(e) => tracing::info!(path, error = %e, "no survey loaded: starting empty"),
         }
         self.survey_file = Some(path.to_string());
+        self.load_abs();
         self
     }
 
@@ -949,6 +989,12 @@ impl Engine {
             match self.encode_survey().and_then(|b| crate::persist::write_atomic(path, &b)) {
                 Ok(()) => tracing::info!(path, "survey saved"),
                 Err(e) => tracing::warn!(path, error = %e, "survey not saved"),
+            }
+        }
+        if let Some(path) = self.abs_file() {
+            match crate::persist::write_atomic(&path, &self.encode_abs()) {
+                Ok(()) => tracing::info!(path, "suspect GPS-timed pairs saved"),
+                Err(e) => tracing::warn!(path, error = %e, "suspect GPS-timed pairs not saved"),
             }
         }
     }
@@ -989,6 +1035,50 @@ impl Engine {
     pub fn with_reconnect_grace(mut self, s: f64) -> Engine {
         self.reconnect_grace = s.max(0.0);
         self
+    }
+
+    /// Use known clock edges between GPS-timed receivers (abstime.rs).
+    pub fn with_abs_time(mut self, on: bool) -> Engine {
+        self.abs_time = on;
+        if on {
+            *self.stats.abs_json.lock().unwrap() = r#"{"enabled":true,"pairs":[]}"#.into();
+        }
+        self.load_abs();
+        self
+    }
+
+    /// Where suspect GPS-GPS pairs and excluded boards are kept: next to the
+    /// survey file, with `--abs-time` only.
+    fn abs_file(&self) -> Option<String> {
+        self.survey_file.as_ref().filter(|_| self.abs_time).map(|p| format!("{p}.abs-suspect.json"))
+    }
+
+    /// Suspect pairs and excluded boards from the last run, with the
+    /// expected edge and declared delay they were judged with.
+    fn load_abs(&mut self) {
+        let Some(path) = self.abs_file() else { return };
+        match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| decode_abs(&b, unix_now())) {
+            Ok((pairs, boards)) => {
+                tracing::info!(path, pairs = pairs.len(), boards = boards.len(), "suspect GPS-timed pairs and boards loaded");
+                self.abs_pairs.extend(pairs);
+                self.abs_boards.extend(boards);
+            }
+            Err(e) => tracing::info!(path, error = %e, "no suspect GPS-timed pairs loaded"),
+        }
+    }
+
+    fn encode_abs(&self) -> Vec<u8> {
+        let hex = |v: CovId| format!("{v:016x}");
+        let mut pairs: Vec<_> = self.abs_pairs.iter().filter(|(_, c)| c.suspect).collect();
+        pairs.sort_unstable_by_key(|(k, _)| **k);
+        let mut boards: Vec<_> = self.abs_boards.iter().collect();
+        boards.sort_unstable_by_key(|(k, _)| **k);
+        let doc = serde_json::json!({
+            "version": 1,
+            "pairs": pairs.iter().map(|((a, b), c)| serde_json::json!({"a": hex(*a), "b": hex(*b), "expected": c.expected, "flagged": c.flagged})).collect::<Vec<_>>(),
+            "boards": boards.iter().map(|(id, m)| serde_json::json!({"id": hex(**id), "delay": m.delay, "since": m.since})).collect::<Vec<_>>(),
+        });
+        doc.to_string().into_bytes()
     }
 
     /// Answer coverage questions arriving on `rx` (see `CovQuery`).
@@ -1076,6 +1166,11 @@ impl Engine {
                 self.aircraft.entry(icao).or_default().geo_baro = Some((delta_ft as f64, now));
             }
             Event::ClockReset { conn, .. } => self.clock_reset(conn),
+            Event::Timing { conn, abs } => {
+                if let Some(r) = self.rx_by_conn.get(&conn).and_then(|k| self.rxs.get_mut(k)) {
+                    r.abs = abs;
+                }
+            }
             Event::PositionUpdate { conn, lat, lon, alt } => {
                 if let Some(k) = self.rx_by_conn.get(&conn).copied() {
                     // A moved antenna invalidates every pair it is in.
@@ -1111,6 +1206,7 @@ impl Engine {
             user: Arc::from(info.user.as_str()),
             freq: info.clock.freq(),
             jitter: info.clock.jitter(),
+            abs: info.abs,
             info,
             pos,
             peers: HashSet::default(),
@@ -1257,7 +1353,8 @@ impl Engine {
 
     /// A parked receiver continues on a new connection. Kept: its clock
     /// pairs and clock epoch, noise scale and health, wall map, place and
-    /// survey identity. New: the connection (info, tx), nothing requested.
+    /// survey identity. New: the connection (info, tx) and its GPS timing
+    /// (the hybrid router passes the feed's on), nothing requested.
     ///
     /// The pairs are physical (two counters, two crystals) and stay valid as
     /// long as the counter runs on, which a reconnect alone does not tell:
@@ -1272,6 +1369,7 @@ impl Engine {
         let Some(r) = self.rxs.get_mut(&k) else { return };
         r.conn = conn;
         r.user = Arc::from(info.user.as_str());
+        r.abs = info.abs;
         r.info = info;
         r.tx = tx;
         r.parked = None;
@@ -1332,6 +1430,9 @@ impl Engine {
         if let Some(r) = self.rxs.get_mut(&k) {
             r.wall = WallMap::default();
             r.epoch = r.epoch.wrapping_add(1);
+            // Its timestamps jumped: GPS time no more until the registry
+            // says so again (its next refresh).
+            r.abs = None;
         }
         let peers: Vec<RxKey> = self.rxs.get(&k).map(|r| r.peers.iter().copied().collect()).unwrap_or_default();
         for p in peers {
@@ -1793,7 +1894,74 @@ impl Engine {
                 }
             };
         }
+        if self.abs_time && ok > 0 {
+            self.abs_check(pk, a.tdb, now);
+        }
         (ok, bad)
+    }
+
+    /// A receiver's GPS timing, when it holds at `now`.
+    fn abs_at(&self, k: RxKey, now: f64) -> Option<(AbsTime, CovId)> {
+        let r = self.rxs.get(&k)?;
+        Some((r.abs.filter(|x| x.valid(now))?, r.cov))
+    }
+
+    /// Cross-check a GPS-GPS clock pair that just took a sync point: its
+    /// predicted theta at a's time `s_a` against the known edge (abstime.rs).
+    fn abs_check(&mut self, pk: (RxKey, RxKey), s_a: f64, now: f64) {
+        let (Some((xa, ca)), Some((xb, cb))) = (self.abs_at(pk.0, now), self.abs_at(pk.1, now)) else { return };
+        let Some(m) = self.pairs.get(&pk).filter(|m| ca != cb && m.usable(now)) else { return };
+        let (theta, var) = m.predict(s_a);
+        // theta = s_b - s_a with a = the lower key; kept by identity, lower first.
+        let expected = xb.delay - xa.delay;
+        let sign = if ca < cb { 1.0 } else { -1.0 };
+        let sigma = (var + xa.sigma * xa.sigma + xb.sigma * xb.sigma).sqrt();
+        let c = self.abs_pairs.entry(pair_key(ca, cb)).or_default();
+        let change = c.observe(sign * (theta - expected), sigma, sign * expected, now);
+        let (dev, limit) = (c.dev, PairCheck::limit(sigma));
+        self.stats.abs_checks.fetch_add(1, Ordering::Relaxed);
+        if dev.abs() > limit {
+            self.stats.abs_checks_over.fetch_add(1, Ordering::Relaxed);
+        }
+        let (lo, hi) = pair_key(ca, cb);
+        self.abs_dirty |= change != abstime::Change::None;
+        match change {
+            abstime::Change::Suspect => {
+                self.stats.abs_suspect_events.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(a = format!("{lo:016x}"), b = format!("{hi:016x}"), dev_ns = (dev * 1e9).round(), limit_ns = (limit * 1e9).round(),
+                    "GPS-timed pair disagrees with its known clock edge: edge not used");
+            }
+            abstime::Change::Cleared => {
+                tracing::info!(a = format!("{lo:016x}"), b = format!("{hi:016x}"), "GPS-timed pair agrees with its known clock edge again, or its delays changed");
+            }
+            abstime::Change::None => {}
+        }
+    }
+
+    /// A receiver's GPS timing for known edges: valid, and the board not
+    /// excluded.
+    fn abs_usable(&self, k: RxKey, now: f64) -> Option<(AbsTime, CovId)> {
+        self.abs_at(k, now).filter(|(_, id)| self.abs_boards.is_empty() || !self.abs_boards.contains_key(id))
+    }
+
+    /// The members' GPS timing for one group, or nothing when fewer than two
+    /// have it (no known edge possible) or `--abs-time` is off.
+    fn abs_nodes(&self, keys: &[RxKey], now: f64) -> Vec<Option<AbsNode>> {
+        if !self.abs_time || keys.iter().filter(|&&k| self.abs_usable(k, now).is_some()).count() < 2 {
+            return Vec::new();
+        }
+        keys.iter().map(|&k| self.abs_usable(k, now).map(|(x, id)| AbsNode { delay: x.delay, var: x.sigma * x.sigma, id })).collect()
+    }
+
+    /// The known edge between two GPS-timed members (theta = s_j - s_i = d_j
+    /// - d_i, no drift), unless too uncertain or its pair is suspect.
+    fn known_edge(&self, x: &AbsNode, y: &AbsNode) -> Option<(f64, f64, f64)> {
+        let var = x.var + y.var;
+        if var.sqrt() > crate::clock::MAX_SIGMA || x.id == y.id || self.abs_pairs.get(&pair_key(x.id, y.id)).is_some_and(|c| c.suspect) {
+            return None;
+        }
+        self.stats.abs_edges.fetch_add(1, Ordering::Relaxed);
+        Some((y.delay - x.delay, var, 0.0))
     }
 
     /// Both receivers' view of one sync observation, for the survey: for
@@ -1987,8 +2155,15 @@ impl Engine {
     /// The clock edge between nodes i and j of a group (receiver keys, local
     /// times of this event), as norm::normalize_with_rates wants it: (theta,
     /// variance, rate) with s_j - s_i ~= theta at node i's time `s_of[i]` and
-    /// rate = d(theta)/d(s_i), or None when that pair is not usable.
-    fn edge(&self, keys: &[RxKey], s_of: &[f64], i: usize, j: usize, now: f64) -> Option<(f64, f64, f64)> {
+    /// rate = d(theta)/d(s_i), or None when that pair is not usable. `abs`:
+    /// the nodes' GPS timing (`abs_nodes`; empty = none): two GPS-timed
+    /// nodes get their known edge, with or without a clock pair.
+    fn edge(&self, keys: &[RxKey], s_of: &[f64], i: usize, j: usize, now: f64, abs: &[Option<AbsNode>]) -> Option<(f64, f64, f64)> {
+        if let (Some(Some(x)), Some(Some(y))) = (abs.get(i), abs.get(j)) {
+            if let Some(e) = self.known_edge(x, y) {
+                return Some(e);
+            }
+        }
         let pk = pair_key(keys[i], keys[j]);
         let m = self.pairs.get(&pk)?;
         if !m.usable(now) {
@@ -2023,10 +2198,11 @@ impl Engine {
         }
         // The members' edges, once: they decide on bridges and feed the solve.
         let k = keys.len();
+        let abs = self.abs_nodes(&keys, now);
         let mut cache = vec![None; k * k];
         for i in 0..k {
             for j in (i + 1)..k {
-                cache[i * k + j] = self.edge(&keys, &s_of, i, j, now);
+                cache[i * k + j] = self.edge(&keys, &s_of, i, j, now, &abs);
             }
         }
         // Bridges only when the members' own clock graph is disconnected
@@ -2076,7 +2252,7 @@ impl Engine {
         let mut edges = vec![None; n * n];
         for i in 0..n {
             for j in (i + 1)..n {
-                edges[i * n + j] = if j < k { cache[i * k + j] } else { self.edge(&keys_all, &s_of, i, j, now) };
+                edges[i * n + j] = if j < k { cache[i * k + j] } else { self.edge(&keys_all, &s_of, i, j, now, &[]) };
             }
         }
         Frozen { keys, nodes, copies, nodes_all: Some(nodes_all), edges, comp }
@@ -2473,6 +2649,111 @@ impl Engine {
         }
         self.render_registry(now);
         self.render_clients(now);
+        self.render_abs(now);
+    }
+
+    /// `--abs-time` housekeeping: suspect pairs whose declared delays moved
+    /// start over; a pair's check not compared for `abstime::KEEP` is
+    /// forgotten unless suspect; boards are excluded and let back in
+    /// (abstime::board_suspect); what changed is saved. Then `/abs.json` and
+    /// the gauges. Identities as the feed keys them, times in ns; per pair,
+    /// dev = theta - expected with theta = s_b - s_a and expected = delay_b -
+    /// delay_a.
+    fn render_abs(&mut self, now: f64) {
+        if !self.abs_time {
+            return;
+        }
+        let hex = |v: CovId| format!("{v:016x}");
+        let mut receivers: Vec<(CovId, AbsTime)> =
+            self.rxs.values().filter(|r| r.parked.is_none()).filter_map(|r| Some((r.cov, r.abs.filter(|x| x.valid(now))?))).collect();
+        receivers.sort_unstable_by_key(|x| x.0);
+        let claims: HashMap<CovId, AbsTime> = receivers.iter().copied().collect();
+        let moved = |id: &CovId, m: &BoardMark| matches!((m.delay, claims.get(id)), (Some(d0), Some(x)) if (x.delay - d0).abs() > abstime::EXPECTED_MOVE);
+        let boards_moved: HashSet<CovId> = self.abs_boards.iter().filter(|(id, m)| moved(id, m)).map(|(id, _)| *id).collect();
+        for ((a, b), c) in self.abs_pairs.iter_mut().filter(|(_, c)| c.suspect) {
+            let expected = match (claims.get(a), claims.get(b)) {
+                (Some(xa), Some(xb)) => xb.delay - xa.delay,
+                _ => c.expected,
+            };
+            if (expected - c.expected).abs() > abstime::EXPECTED_MOVE || boards_moved.contains(a) || boards_moved.contains(b) {
+                c.rebase(expected);
+                c.updated = now;
+                self.abs_dirty = true;
+                tracing::info!(a = hex(*a), b = hex(*b), "GPS-timed pair: declared delays changed, no longer suspect");
+            }
+        }
+        self.abs_pairs.retain(|_, c| c.suspect || now - c.updated <= abstime::KEEP);
+        // Per board: pairs checked, suspect.
+        let mut counts: HashMap<CovId, (usize, usize)> = HashMap::default();
+        for ((a, b), c) in &self.abs_pairs {
+            for id in [a, b] {
+                let e = counts.entry(*id).or_default();
+                e.0 += 1;
+                e.1 += c.suspect as usize;
+            }
+        }
+        let mut cleared = Vec::new();
+        self.abs_boards.retain(|id, m| {
+            if m.delay.is_none() {
+                m.delay = claims.get(id).map(|x| x.delay);
+            }
+            let keep = counts.get(id).is_some_and(|c| c.1 > 0) && !boards_moved.contains(id);
+            if !keep {
+                cleared.push(*id);
+            }
+            keep
+        });
+        for id in cleared {
+            self.abs_dirty = true;
+            tracing::info!(id = hex(id), "GPS-timed board: known edges again (no suspect pair left, or its delay changed)");
+        }
+        for (id, &(checked, suspect)) in &counts {
+            if abstime::board_suspect(suspect, checked) && !self.abs_boards.contains_key(id) {
+                self.abs_boards.insert(*id, BoardMark { delay: claims.get(id).map(|x| x.delay), since: now });
+                self.abs_dirty = true;
+                self.stats.abs_board_events.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(id = hex(*id), suspect, checked, "GPS-timed board disagrees with its known clock edges: no known edges for it");
+            }
+        }
+        if let Some(path) = self.abs_file() {
+            if self.abs_dirty || now - self.abs_saved >= SURVEY_SAVE_EVERY {
+                self.abs_writer.spawn(path, self.encode_abs());
+                (self.abs_dirty, self.abs_saved) = (false, now);
+            }
+        }
+
+        let ns = |v: f64| (v * 1e10).round() / 10.0;
+        let mut pairs: Vec<(&(CovId, CovId), &PairCheck)> = self.abs_pairs.iter().collect();
+        pairs.sort_unstable_by_key(|(k, _)| **k);
+        let suspect = pairs.iter().filter(|(_, c)| c.suspect).count();
+        let mut boards: Vec<(&CovId, &BoardMark)> = self.abs_boards.iter().collect();
+        boards.sort_unstable_by_key(|(k, _)| **k);
+        let doc = serde_json::json!({
+            "enabled": true,
+            "generated": now,
+            "receivers": receivers.iter().map(|(id, x)| {
+                let (checked, suspect) = counts.get(id).copied().unwrap_or_default();
+                serde_json::json!({
+                    "id": hex(*id), "sigma_ns": ns(x.sigma), "delay_ns": ns(x.delay), "valid_s": (x.valid_until - now).min(1e9).round(),
+                    "pairs": checked, "pairs_suspect": suspect, "board_suspect": self.abs_boards.contains_key(id),
+                })
+            }).collect::<Vec<_>>(),
+            "boards_suspect": boards.iter().map(|(id, m)| serde_json::json!({
+                "id": hex(**id), "delay_ns": m.delay.map(ns), "since_s": (now - m.since).round(),
+            })).collect::<Vec<_>>(),
+            "pairs_suspect": suspect,
+            "pairs": pairs.iter().map(|((a, b), c)| serde_json::json!({
+                "a": hex(*a), "b": hex(*b), "n": c.n,
+                "mean_dev_ns": ns(c.mean()), "std_dev_ns": ns(c.std()), "expected_ns": ns(c.expected),
+                "last_dev_ns": ns(c.dev), "last_sigma_ns": ns(c.sigma), "suspect": c.suspect, "flagged": c.flagged,
+                "age_s": (now - c.updated).round(),
+            })).collect::<Vec<_>>(),
+        });
+        self.stats.abs_receivers.store(receivers.len() as u64, Ordering::Relaxed);
+        self.stats.abs_pairs.store(pairs.len() as u64, Ordering::Relaxed);
+        self.stats.abs_pairs_suspect.store(suspect as u64, Ordering::Relaxed);
+        self.stats.abs_boards_suspect.store(boards.len() as u64, Ordering::Relaxed);
+        *self.stats.abs_json.lock().unwrap() = doc.to_string();
     }
 
     /// Receivers with a UUID, keyed as readsb keys the feed (first 64 bits).
@@ -2491,6 +2772,7 @@ impl Engine {
                     alt: r.info.alt,
                     clock: r.info.clock.as_str().to_string(),
                     privacy: r.info.privacy,
+                    time: None,
                 })
             })
             .collect();
@@ -2706,6 +2988,34 @@ fn load_survey(path: &str) -> anyhow::Result<(Survey, HashMap<CovId, [f64; 3]>)>
     Ok((sv, applied))
 }
 
+/// Suspect GPS-GPS pairs and excluded boards, as saved.
+type AbsSaved = (Vec<((CovId, CovId), PairCheck)>, Vec<(CovId, BoardMark)>);
+
+/// A file written by `Engine::encode_abs`: suspect pairs (expected edge they
+/// were judged against, times flagged) and excluded boards, as of `now`.
+fn decode_abs(b: &[u8], now: f64) -> anyhow::Result<AbsSaved> {
+    let doc: serde_json::Value = serde_json::from_slice(b)?;
+    anyhow::ensure!(doc["version"] == 1, "unknown version");
+    let id = |v: &serde_json::Value| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok());
+    let empty = Vec::new();
+    let pairs = doc["pairs"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|p| {
+            let (a, b, expected) = (id(&p["a"])?, id(&p["b"])?, p["expected"].as_f64().filter(|v| v.is_finite())?);
+            Some((pair_key(a, b), PairCheck::restored(expected, p["flagged"].as_u64().unwrap_or(1), now)))
+        })
+        .collect();
+    let boards = doc["boards"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|m| Some((id(&m["id"])?, BoardMark { delay: m["delay"].as_f64(), since: m["since"].as_f64().unwrap_or(now) })))
+        .collect();
+    Ok((pairs, boards))
+}
+
 /// The declared position (`enu`'s origin) moved by `d` (east, north, up m).
 fn corrected(enu: &Enu, d: &[f64; 3]) -> Ecef {
     let (o, r) = (enu.origin, &enu.r);
@@ -2727,6 +3037,9 @@ pub(crate) fn fxhash(b: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod takeover_tests;
+
+#[cfg(test)]
+mod abs_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2756,6 +3069,7 @@ mod tests {
             connection: String::new(),
             msgs: Default::default(),
             serve: None,
+            abs: None,
         };
         e.connect(conn, info, tx, 0.0);
         e.rx_by_conn[&conn]
@@ -2845,6 +3159,7 @@ mod tests {
             connection: String::new(),
             msgs: Default::default(),
             serve: Some(crate::types::ServeOpts { results: ResultFormat::Ecef, stats: true }),
+            abs: None,
         };
         e.connect(conn, info, tx, now);
         (e.rx_by_conn[&conn], rx)

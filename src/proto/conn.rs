@@ -105,6 +105,7 @@ pub(super) async fn run(
         connection: a.connection.clone(),
         msgs: msgs.clone(),
         serve: (!cfg.shadow).then(|| ServeOpts { results: a.result_format, stats: py::truthy(Some(&a.return_stats)) }),
+        abs: None,
     };
     Counters::inc(&counters.handshake_ok);
     info!(conn, user = %info.user, source = %info.source_ip, compress = a.compress, clock = info.clock.as_str(), version = %info.client_version, "handshake accepted");

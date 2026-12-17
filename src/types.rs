@@ -89,6 +89,29 @@ impl ClockType {
     }
 }
 
+/// A receiver whose timestamps are GPS time: a linear 12 MHz count of GPS
+/// nanoseconds since 1980-01-06, modulo 0xFF0000000000, as a hardware
+/// receiver writes it once its timebase is locked. The device gateway
+/// registry says which receivers do (relay/registry.rs). For two of them, at
+/// one instant, s_b - s_a = delay_b - delay_a with no drift: a known clock
+/// edge (engine.rs, `--abs-time`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbsTime {
+    /// 1-sigma error of its timestamps against true GPS time, seconds.
+    pub sigma: f64,
+    /// Fixed receive-chain delay, seconds: its timestamps read this much late.
+    pub delay: f64,
+    /// Wall time (unix s) after which the claim no longer holds unless the
+    /// registry renews it.
+    pub valid_until: f64,
+}
+
+impl AbsTime {
+    pub fn valid(&self, now: f64) -> bool {
+        now <= self.valid_until
+    }
+}
+
 /// Everything the handshake tells us about a receiver.
 #[derive(Debug, Clone)]
 pub struct ReceiverInfo {
@@ -121,6 +144,9 @@ pub struct ReceiverInfo {
     /// engine then chooses its traffic and answers it. None = shadow, or an
     /// input that is not an mlat-client (the Beast feed).
     pub serve: Option<ServeOpts>,
+    /// GPS timing from the feed's registry at connect (`Event::Timing`
+    /// renews it); None for mlat-client connections.
+    pub abs: Option<AbsTime>,
 }
 
 /// What a served client asked for in its handshake.
@@ -173,6 +199,9 @@ pub enum Event {
     ClockReset { conn: ConnId, reason: &'static str },
     /// Client reported a new antenna position.
     PositionUpdate { conn: ConnId, lat: f64, lon: f64, alt: f64 },
+    /// A feed receiver's GPS timing, renewed at each registry refresh while
+    /// it has one, and once None when it no longer does.
+    Timing { conn: ConnId, abs: Option<AbsTime> },
     /// An aircraft's geometric (GNSS, WGS84 height) minus barometric altitude
     /// from its ADS-B airborne velocity message (TC 19), feet. Not tied to a
     /// receiver: a fact about the aircraft, for the altitude model.

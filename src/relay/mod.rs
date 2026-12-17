@@ -38,16 +38,42 @@ use beast::{Frame, Parser};
 
 /// No byte for this long on a feed connection = stalled: reconnect.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-const REGISTRY_EVERY: Duration = Duration::from_secs(60);
+/// A registry is re-read this often unless its URL says otherwise (`URL@SECONDS`).
+pub const REGISTRY_EVERY: Duration = Duration::from_secs(60);
 const REGISTRY_RETRY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct FeedConfig {
     /// (name, host:port) per cell.
     pub cells: Vec<(String, String)>,
-    /// One or more registry URLs, comma-separated (registry::merge: on the same id the later wins).
-    pub receivers_url: String,
+    /// Registries, each with how often it is re-read (`registry_sources`);
+    /// registry::merge: on the same id the later wins.
+    pub registries: Vec<(String, Duration)>,
     pub adapter: AdapterConfig,
+}
+
+/// `--feed-receivers-url`: registry URLs, comma-separated, each optionally
+/// followed by `@SECONDS`, how often it is re-read (default 60). The device
+/// gateway's registry is small and carries GPS timing claims that hold 30 s:
+/// `http://mlat-ng:9100/receivers.json,http://gateway:8080/receivers.json@10`.
+/// Only digits (and a point) after the last '@' of the last path segment are
+/// a refresh; any other '@' is part of the URL. A refresh outside 1..3600 s
+/// is an error.
+pub fn registry_sources(s: &str) -> anyhow::Result<Vec<(String, Duration)>> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| {
+            let last = &u[u.rfind('/').map_or(0, |i| i + 1)..];
+            let refresh = last.rsplit_once('@').map(|(_, secs)| secs).filter(|secs| {
+                !secs.is_empty() && secs.bytes().all(|c| c.is_ascii_digit() || c == b'.') && secs.parse::<f64>().is_ok()
+            });
+            let Some(secs) = refresh else { return Ok((u.to_string(), REGISTRY_EVERY)) };
+            let v: f64 = secs.parse()?;
+            anyhow::ensure!((1.0..=3600.0).contains(&v), "registry refresh must be 1..3600 s: {u}");
+            Ok((u[..u.len() - secs.len() - 1].to_string(), Duration::from_secs_f64(v)))
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -94,14 +120,12 @@ pub async fn run(cfg: FeedConfig, stats: Arc<FeedStats>, engine: mpsc::Sender<Ev
     for (i, (name, addr)) in cfg.cells.iter().enumerate() {
         tokio::spawn(read_cell(i, name.clone(), addr.clone(), stats.clone(), btx.clone()));
     }
-    let urls: Vec<String> =
-        cfg.receivers_url.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
-    let (rtx, mut rrx) = mpsc::channel(4 * urls.len().max(1));
-    for (i, url) in urls.iter().enumerate() {
-        tokio::spawn(fetch_registry(i, url.clone(), stats.clone(), rtx.clone()));
+    let (rtx, mut rrx) = mpsc::channel(4 * cfg.registries.len().max(1));
+    for (i, (url, every)) in cfg.registries.iter().enumerate() {
+        tokio::spawn(fetch_registry(i, url.clone(), *every, stats.clone(), rtx.clone()));
     }
     drop(rtx);
-    let mut parts: Vec<crate::hashing::HashMap<u64, registry::Receiver>> = vec![Default::default(); urls.len()];
+    let mut parts: Vec<crate::hashing::HashMap<u64, registry::Receiver>> = vec![Default::default(); cfg.registries.len()];
 
     let mut ad = Adapter::new(cfg.adapter.clone(), stats.adapter.clone());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -194,13 +218,18 @@ async fn read_cell(i: usize, name: String, addr: String, stats: Arc<FeedStats>, 
 async fn fetch_registry(
     source: usize,
     url: String,
+    every: Duration,
     stats: Arc<FeedStats>,
     out: mpsc::Sender<(usize, crate::hashing::HashMap<u64, registry::Receiver>)>,
 ) {
+    let retry = REGISTRY_RETRY.min(every);
     loop {
+        // GPS timing claims hold from the request, not its answer: a slow
+        // one must not stretch them (registry::abs_of).
+        let fetched = unix_now();
         match http_get(&url).await.and_then(|b| Ok(serde_json::from_str::<registry::Doc>(&b)?)) {
             Ok(doc) => {
-                let reg = registry::parse(&doc);
+                let reg = registry::parse(&doc, fetched);
                 let empty = reg.is_empty();
                 stats.registry_ok_ms.store((unix_now() * 1000.0) as u64, Ordering::Relaxed);
                 if out.send((source, reg)).await.is_err() {
@@ -208,18 +237,18 @@ async fn fetch_registry(
                 }
                 // The primary fills its registry ~10 s after a restart.
                 if empty {
-                    tokio::time::sleep(REGISTRY_RETRY).await;
+                    tokio::time::sleep(retry).await;
                     continue;
                 }
             }
             Err(e) => {
                 stats.registry_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(%url, error = %e, "receiver registry fetch failed");
-                tokio::time::sleep(REGISTRY_RETRY).await;
+                tokio::time::sleep(retry).await;
                 continue;
             }
         }
-        tokio::time::sleep(REGISTRY_EVERY).await;
+        tokio::time::sleep(every).await;
     }
 }
 

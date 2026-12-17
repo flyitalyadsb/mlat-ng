@@ -19,6 +19,7 @@ fn info(uuid: Option<&str>) -> ReceiverInfo {
         connection: String::new(),
         msgs: Default::default(),
         serve: None,
+        abs: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn shape(evs: &[Event]) -> Vec<(&'static str, ConnId)> {
             Event::PositionUpdate { conn, .. } => ("position", *conn),
             Event::RateReport { conn, .. } => ("rates", *conn),
             Event::GeoBaro { .. } => ("geo_baro", 0),
+            Event::Timing { conn, .. } => ("timing", *conn),
         })
         .collect()
 }
@@ -326,4 +328,95 @@ fn router_metrics_include_the_serve_gauges() {
     for want in ["mlat_ng_hybrid_owner_serve 1\n", "mlat_ng_hybrid_served_with_shadow 1\n", "mlat_ng_hybrid_shadow_of_served_dropped_total 1\n"] {
         assert!(o.contains(want), "missing {want:?} in\n{o}");
     }
+}
+
+fn gps(until: f64) -> crate::types::AbsTime {
+    crate::types::AbsTime { sigma: 30e-9, delay: 5e-9, valid_until: until }
+}
+
+fn feed_ev(conn: ConnId, abs: Option<crate::types::AbsTime>) -> Event {
+    let (tx, _) = mpsc::channel(1);
+    Event::Connect { conn, info: ReceiverInfo { abs, ..info(Some(KEY)) }, tx }
+}
+
+fn timing(conn: ConnId, until: Option<f64>) -> Event {
+    Event::Timing { conn, abs: until.map(gps) }
+}
+
+/// The claims of the Timing events in `evs`, by owner.
+fn claims(evs: &[Event]) -> Vec<(ConnId, Option<f64>)> {
+    evs.iter()
+        .filter_map(|e| match e {
+            Event::Timing { conn, abs } => Some((*conn, abs.map(|x| x.valid_until))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn gps_timing_follows_the_owner_of_the_key() {
+    let mut r = router();
+    let mut out = Vec::new();
+    // The feed alone: its Connect carries the claim, nothing more.
+    r.on_event(Src::Feed, feed_ev(100, Some(gps(30.0))), &mut out);
+    assert_eq!(shape(&out), vec![("connect", 100)]);
+    out.clear();
+    r.on_event(Src::Feed, timing(100, Some(40.0)), &mut out);
+    assert_eq!(claims(&out), vec![(100, Some(40.0))]);
+    // The client takes the key: its Connect has no claim, the feed's follows.
+    out.clear();
+    r.on_event(Src::Client, conn_ev(1, Some(KEY)), &mut out);
+    assert_eq!(shape(&out), vec![("disconnect", 100), ("connect", 1), ("timing", 1)]);
+    assert_eq!(claims(&out), vec![(1, Some(40.0))]);
+    // Renewals from the feed go to the owner.
+    out.clear();
+    r.on_event(Src::Feed, timing(100, Some(50.0)), &mut out);
+    assert_eq!(claims(&out), vec![(1, Some(50.0))]);
+    // Back to the feed: its Connect has the claim it connected with, the
+    // latest follows.
+    out.clear();
+    r.on_event(Src::Client, Event::Disconnect { conn: 1 }, &mut out);
+    assert_eq!(shape(&out), vec![("disconnect", 1), ("connect", 100), ("timing", 100)]);
+    assert_eq!(claims(&out), vec![(100, Some(50.0))]);
+}
+
+#[test]
+fn a_feed_joining_or_leaving_tells_the_client_owner() {
+    let mut r = router();
+    let mut out = Vec::new();
+    r.on_event(Src::Client, conn_ev(1, Some(KEY)), &mut out);
+    out.clear();
+    // Its Connect does not reach the engine; its claim does.
+    r.on_event(Src::Feed, feed_ev(100, Some(gps(30.0))), &mut out);
+    assert_eq!(shape(&out), vec![("timing", 1)]);
+    // The feed receiver goes (idle, or more than one clock): so does its claim.
+    out.clear();
+    r.on_event(Src::Feed, Event::Disconnect { conn: 100 }, &mut out);
+    assert_eq!(claims(&out), vec![(1, None)]);
+    // No claim, nothing to say.
+    out.clear();
+    r.on_event(Src::Feed, feed_ev(101, None), &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_withdrawn_claim_stays_withdrawn_through_a_handover() {
+    let mut r = router();
+    let mut out = Vec::new();
+    r.on_event(Src::Feed, feed_ev(100, Some(gps(30.0))), &mut out);
+    r.on_event(Src::Client, conn_ev(1, Some(KEY)), &mut out);
+    // The registry withdraws it (the receiver lost GPS).
+    out.clear();
+    r.on_event(Src::Feed, timing(100, None), &mut out);
+    assert_eq!(claims(&out), vec![(1, None)]);
+    // Back to the feed: its Connect has the claim it connected with, the
+    // withdrawal follows.
+    out.clear();
+    r.on_event(Src::Client, Event::Disconnect { conn: 1 }, &mut out);
+    assert_eq!(shape(&out), vec![("disconnect", 1), ("connect", 100), ("timing", 100)]);
+    assert_eq!(claims(&out), vec![(100, None)]);
+    // The client again: its Connect has none, and none is due.
+    out.clear();
+    r.on_event(Src::Client, conn_ev(2, Some(KEY)), &mut out);
+    assert_eq!(shape(&out), vec![("disconnect", 100), ("connect", 2)]);
 }

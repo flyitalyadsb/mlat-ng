@@ -114,6 +114,7 @@ impl ClientSim {
                 connection: String::new(),
                 msgs: Default::default(),
                 serve: Some(ServeOpts { results: ResultFormat::Ecef, stats: true }),
+                abs: None,
             },
             tx,
         });

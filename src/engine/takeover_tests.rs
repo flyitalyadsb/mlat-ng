@@ -36,6 +36,7 @@ fn info(n: u64, serve: bool) -> ReceiverInfo {
         connection: String::new(),
         msgs: Default::default(),
         serve: serve.then_some(ServeOpts { results: ResultFormat::Ecef, stats: false }),
+        abs: None,
     }
 }
 

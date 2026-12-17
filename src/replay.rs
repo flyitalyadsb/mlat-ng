@@ -153,6 +153,10 @@ pub struct ReplayArgs {
     /// Run the workers on their own threads (otherwise inline).
     #[arg(long, default_value_t = false)]
     threads: bool,
+    /// As the server's --abs-time. GPS timing in the registry file holds
+    /// for the whole replay.
+    #[arg(long, default_value_t = false)]
+    abs_time: bool,
 }
 
 /// Plain Beast (`0x1A '2'|'3'` + 6-byte timestamp + signal + payload, 0x1A
@@ -309,7 +313,7 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
     let a = ReplayArgs::parse_from(argv);
     crate::hashing::set_seed(a.hash_seed);
     let doc: registry::Doc = serde_json::from_reader(File::open(&a.receivers)?)?;
-    let mut reg = registry::parse(&doc);
+    let mut reg = registry::parse(&doc, f64::INFINITY);
     // Survey test: move a share of the declared positions; remember by how
     // much (east, north metres), keyed by receiver id.
     let mut moved: HashMap<u64, (f64, f64)> = HashMap::default();
@@ -367,6 +371,7 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
         .with_two_site(a.two_site)
         .with_bench_two_sites(a.bench_two_sites)
         .with_reconnect_grace(a.reconnect_grace_s)
+        .with_abs_time(a.abs_time)
         .with_serve_params(crate::interest::Params {
             no_adsb_mlat_s: a.serve_no_adsb_s,
             max_sync_rate: a.serve_max_sync_rate,
@@ -707,6 +712,9 @@ pub fn main(argv: Vec<String>) -> anyhow::Result<()> {
                 "sync_refs_geometric": l(&stats.sync_refs_geometric)},
             "bridging": {"groups": l(&stats.groups_bridged), "receivers": l(&stats.bridge_receivers),
                 "copies_gained": l(&stats.bridged_copies)},
+            "abs_time": {"enabled": a.abs_time, "known_edges": l(&stats.abs_edges), "checks": l(&stats.abs_checks),
+                "checks_over": l(&stats.abs_checks_over), "suspect_events": l(&stats.abs_suspect_events),
+                "pairs": serde_json::from_str::<serde_json::Value>(&stats.abs_json.lock().unwrap()).ok().and_then(|v| v.get("pairs").cloned())},
         },
         "bench": {
             "fix_error": quantiles(fix_errs),

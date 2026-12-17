@@ -75,7 +75,7 @@ fn registry_parse_skips_bad_entries() {
         ]}"#,
     )
     .unwrap();
-    let m = registry::parse(&doc);
+    let m = registry::parse(&doc, 0.0);
     assert_eq!(m.len(), 1);
     assert_eq!(m[&0x945e_cb8c_842b_46f9].user, "a");
 }
@@ -83,7 +83,7 @@ fn registry_parse_skips_bad_entries() {
 fn reg(rids: &[(u64, ClockType)]) -> HashMap<u64, Receiver> {
     rids.iter()
         .map(|&(r, clock)| {
-            (r, Receiver { user: format!("u{r}"), lat: 45.0 + r as f64 * 0.01, lon: 9.0, alt: 100.0, clock, privacy: false })
+            (r, Receiver { user: format!("u{r}"), lat: 45.0 + r as f64 * 0.01, lon: 9.0, alt: 100.0, clock, privacy: false, abs: None })
         })
         .collect()
 }
@@ -120,6 +120,7 @@ fn kinds(evs: &[Event]) -> Vec<&'static str> {
             Event::PositionUpdate { .. } => "moved",
             Event::RateReport { .. } => "rate",
             Event::GeoBaro { .. } => "geo_baro",
+            Event::Timing { .. } => "timing",
         })
         .collect()
 }
@@ -373,4 +374,68 @@ fn mode_s_times_are_frame_start_like_mlat_client() {
         _ => None,
     });
     assert_eq!(t, Some((ts - 768) as f64), "{:?}", kinds(&evs));
+}
+
+#[test]
+fn gps_timing_goes_with_the_connect_and_every_refresh() {
+    let gps = |until: f64| crate::types::AbsTime { sigma: 30e-9, delay: 12e-9, valid_until: until };
+    let with_abs = |abs: [Option<crate::types::AbsTime>; 3]| {
+        let mut r = reg(&[(1, ClockType::Beast), (2, ClockType::Beast), (3, ClockType::Dump1090)]);
+        for (k, x) in [1u64, 2, 3].into_iter().zip(abs) {
+            r.get_mut(&k).unwrap().abs = x;
+        }
+        r
+    };
+    let st = Arc::new(AdapterStats::default());
+    let mut a = Adapter::new(AdapterConfig::default(), st);
+    let mut evs = Vec::new();
+    // Before anyone is connected: nothing to tell.
+    a.set_registry(with_abs([Some(gps(1030.0)), None, None]), &mut evs);
+    assert!(evs.is_empty());
+    live(&mut a, &[1, 2, 3], &mut evs);
+    let at_connect: Vec<(u64, bool)> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::Connect { conn, info, .. } => Some((*conn - CONN_BASE, info.abs.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(at_connect, vec![(0, true), (1, false), (2, false)]);
+    // A refresh renews the receivers that have timing, and only them.
+    evs.clear();
+    a.set_registry(with_abs([Some(gps(1040.0)), Some(gps(1040.0)), None]), &mut evs);
+    let timing = |evs: &[Event]| -> Vec<(u64, Option<f64>)> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::Timing { conn, abs } => Some((*conn - CONN_BASE, abs.map(|x| x.valid_until))),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(timing(&evs), vec![(0, Some(1040.0)), (1, Some(1040.0))]);
+    // Gone from one: a single None for it, then nothing more.
+    evs.clear();
+    a.set_registry(with_abs([Some(gps(1050.0)), None, None]), &mut evs);
+    assert_eq!(timing(&evs), vec![(0, Some(1050.0)), (1, None)]);
+    evs.clear();
+    a.set_registry(with_abs([Some(gps(1060.0)), None, None]), &mut evs);
+    assert_eq!(timing(&evs), vec![(0, Some(1060.0))]);
+}
+
+#[test]
+fn registry_urls_carry_their_own_refresh() {
+    use std::time::Duration;
+    let v = super::registry_sources(" http://a:9100/receivers.json , http://gw:8080/receivers.json@10,,http://c/r.json@2.5 ").unwrap();
+    assert_eq!(
+        v,
+        vec![
+            ("http://a:9100/receivers.json".to_string(), super::REGISTRY_EVERY),
+            ("http://gw:8080/receivers.json".to_string(), Duration::from_secs(10)),
+            ("http://c/r.json".to_string(), Duration::from_millis(2500)),
+        ]
+    );
+    assert!(super::registry_sources("").unwrap().is_empty());
+    for bad in ["http://a/r.json@ten", "http://a/r.json@0", "http://a/r.json@-5", "http://a/r.json@99999"] {
+        assert!(super::registry_sources(bad).is_err(), "{bad}");
+    }
 }

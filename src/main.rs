@@ -8,6 +8,7 @@
 // wired everywhere; keep the build quiet until they are.
 #![allow(dead_code)]
 
+mod abstime;
 mod altmodel;
 mod clock;
 mod clientsim;
@@ -52,7 +53,7 @@ struct Args {
     /// BaseStation (SBS) results listen address.
     #[arg(long, default_value = "0.0.0.0:31003", env = "MLAT_NG_SBS_LISTEN")]
     sbs_listen: String,
-    /// HTTP /metrics, /healthz, /state.json, /receivers.json, /clients.json.
+    /// HTTP /metrics, /healthz, /state.json, /receivers.json, /clients.json, /abs.json.
     #[arg(long, default_value = "0.0.0.0:9100", env = "MLAT_NG_HTTP_LISTEN")]
     http_listen: String,
     /// Shadow mode: never ask clients for traffic, never send results. The
@@ -142,7 +143,9 @@ struct Args {
     feed: String,
     /// Where the feed gets receiver positions: the primary's /receivers.json, and optionally more
     /// registries after a comma (e.g. the device gateway's, for receivers with no mlat-client). On the
-    /// same receiver id the later URL wins.
+    /// same receiver id the later URL wins. Each is re-read every 60 s, or every SECONDS with a
+    /// `URL@SECONDS` suffix (the device gateway's small registry carries GPS timing that holds 30 s:
+    /// `...,http://gateway:8080/receivers.json@10`).
     #[arg(long, default_value = "http://mlat-ng:9100/receivers.json", env = "MLAT_NG_FEED_RECEIVERS_URL")]
     feed_receivers_url: String,
     /// Keep 1 in N DF17 sync pairs (the same pairs at every receiver).
@@ -186,6 +189,13 @@ struct Args {
     /// thread. The output does not depend on it.
     #[arg(long, default_value_t = 0, env = "MLAT_NG_WORKERS")]
     workers: usize,
+    /// Known clock edges between GPS-timed receivers (src/abstime.rs): two
+    /// receivers whose registry entry says their timestamps are GPS time are
+    /// normalised with the difference of their declared delays, with or
+    /// without ADS-B aircraft in common, unless their ADS-B clock pair keeps
+    /// disagreeing (/abs.json). Off: GPS timing is ignored.
+    #[arg(long, default_value_t = false, env = "MLAT_NG_ABS_TIME")]
+    abs_time: bool,
 }
 
 /// Serve mode's selection parameters from the flags; the rest are
@@ -268,11 +278,13 @@ fn main() -> anyhow::Result<()> {
     eng = eng.with_reconnect_grace(args.reconnect_grace_s);
     eng = eng.with_serve_params(serve_params(&args));
     eng = eng.with_workers(args.workers.max(1)).with_threads(args.workers > 0);
+    eng = eng.with_abs_time(args.abs_time);
     let (q_tx, q_rx) = mpsc::channel(64);
     eng = eng.with_queries(q_rx);
+    let registries = relay::registry_sources(&args.feed_receivers_url)?;
     let feed_cfg = (!cells.is_empty()).then(|| relay::FeedConfig {
         cells: cells.clone(),
-        receivers_url: args.feed_receivers_url.clone(),
+        registries,
         adapter: relay::adapter::AdapterConfig {
             sync_every: args.feed_sync_every,
             bench_every: args.feed_bench_every,
@@ -323,7 +335,7 @@ fn main() -> anyhow::Result<()> {
             None => (ev_tx.clone(), ev_tx.clone()),
         };
         if let (Some(fc), Some(fs)) = (feed_cfg.clone(), feed_stats.clone()) {
-            tracing::info!(cells = ?fc.cells, receivers = %fc.receivers_url, "feed input enabled");
+            tracing::info!(cells = ?fc.cells, receivers = ?fc.registries, "feed input enabled");
             tokio::spawn(relay::run(fc, fs, feed_tx));
         }
         let render_stats = stats.clone();
@@ -343,6 +355,7 @@ fn main() -> anyhow::Result<()> {
                 "/receivers.json" => Some(("application/json", render_stats.registry_json.lock().unwrap().clone())),
                 "/clients.json" => Some(("application/json", render_stats.clients_json.lock().unwrap().clone())),
                 "/survey.json" => Some(("application/json", render_stats.survey_json.lock().unwrap().clone())),
+                "/abs.json" => Some(("application/json", render_stats.abs_json.lock().unwrap().clone())),
                 "/debug.json" => {
                     let d = render_stats.debug.lock().unwrap().clone();
                     Some(("application/json", serde_json::to_string_pretty(&d).unwrap_or_default()))
@@ -534,6 +547,13 @@ fn render_metrics(
     m("bridge_receivers_total", "counter", l(&s.bridge_receivers));
     m("bridged_copies_total", "counter", l(&s.bridged_copies));
     m("engine_late_ms_max", "gauge", l(&s.loop_late_ms_max));
+    m("abs_receivers", "gauge", l(&s.abs_receivers));
+    m("abs_pairs", "gauge", l(&s.abs_pairs));
+    m("abs_pairs_suspect", "gauge", l(&s.abs_pairs_suspect));
+    m("abs_edges_total", "counter", l(&s.abs_edges));
+    m("abs_checks_total", "counter", l(&s.abs_checks));
+    m("abs_checks_over_total", "counter", l(&s.abs_checks_over));
+    m("abs_suspect_events_total", "counter", l(&s.abs_suspect_events));
     let snap = s.snapshot.lock().unwrap().clone();
     m("receivers", "gauge", snap.receivers as f64);
     m("receivers_suspect", "gauge", snap.receivers_suspect as f64);
@@ -643,5 +663,14 @@ mod tests {
         let cmd = Args::command();
         let arg = cmd.get_arguments().find(|a| a.get_id() == "serve_force_mlat_interval").unwrap();
         assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("MLAT_NG_SERVE_FORCE_MLAT_INTERVAL"));
+    }
+
+    #[test]
+    fn abs_time_is_off_unless_asked() {
+        assert!(!Args::try_parse_from(["mlat-ng"]).unwrap().abs_time);
+        assert!(Args::try_parse_from(["mlat-ng", "--abs-time"]).unwrap().abs_time);
+        let cmd = Args::command();
+        let arg = cmd.get_arguments().find(|a| a.get_id() == "abs_time").unwrap();
+        assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some("MLAT_NG_ABS_TIME"));
     }
 }

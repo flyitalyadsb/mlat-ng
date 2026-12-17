@@ -14,6 +14,9 @@
 //!   reaches the engine once. ClockReset counts only from the owner.
 //! - Seen/Lost/RateReport come from the owner's input only: two inputs
 //!   reporting the same aircraft set would otherwise undo each other's Lost.
+//! - The feed receiver's GPS timing (Timing, and the claim in its Connect)
+//!   is the receiver's whichever input owns the key: it goes to the owner,
+//!   and again to each new owner whose Connect lacks it.
 //! - When the owner disconnects and the other input is still there, the other
 //!   one takes over with its own Connect (the engine re-syncs its clock).
 //! - Connections without a usable UUID, and a second mlat-client with a key
@@ -40,7 +43,7 @@ use tokio::sync::mpsc;
 
 use crate::engine::fxhash;
 use crate::relay::registry::key_of_uuid;
-use crate::types::{ConnId, Event, ReceiverInfo, ToClient};
+use crate::types::{AbsTime, ConnId, Event, ReceiverInfo, ToClient};
 
 /// Recent copies kept per receiver for de-duplication, in counter ticks of a
 /// 12 MHz clock (other clocks keep proportionally less time, still seconds).
@@ -107,6 +110,8 @@ struct Slot {
     seen: HashSet<(u64, u64)>,
     order: VecDeque<(u64, (u64, u64))>,
     newest: u64,
+    /// The feed receiver's latest GPS timing.
+    abs: Option<AbsTime>,
 }
 
 impl Slot {
@@ -140,6 +145,15 @@ impl Slot {
         self.seen.clear();
         self.order.clear();
         self.newest = 0;
+    }
+
+    /// The feed's latest GPS timing to the owner, unless the owner's Connect
+    /// carried that very claim.
+    fn pass_abs(&self, out: &mut Vec<Event>) {
+        let (Some(abs), Some((owner, src))) = (self.abs, self.owner) else { return };
+        if self.side(src).is_some_and(|s| s.info.abs != Some(abs)) {
+            out.push(Event::Timing { conn: owner, abs: Some(abs) });
+        }
     }
 }
 
@@ -191,6 +205,9 @@ impl Router {
             return;
         }
         self.conn_key.insert(side.conn, (key, src));
+        if src == Src::Feed {
+            slot.abs = side.info.abs;
+        }
         match (slot.owner, src) {
             (None, _) => {
                 slot.owner = Some((side.conn, src));
@@ -212,6 +229,7 @@ impl Router {
             Src::Feed => slot.feed = Some(side),
             Src::Serve => slot.serve = Some(side),
         }
+        slot.pass_abs(out);
     }
 
     fn on_disconnect(&mut self, conn: ConnId, out: &mut Vec<Event>) {
@@ -226,7 +244,14 @@ impl Router {
         let Some(slot) = self.slots.get_mut(&key) else { return };
         match src {
             Src::Client => slot.client = None,
-            Src::Feed => slot.feed = None,
+            Src::Feed => {
+                slot.feed = None;
+                // Its timing goes with it (a feed receiver is dropped for
+                // jumping timestamps, too).
+                if let (Some(_), Some((owner, _))) = (slot.abs.take(), slot.owner.filter(|o| o.0 != conn)) {
+                    out.push(Event::Timing { conn: owner, abs: None });
+                }
+            }
             Src::Serve => slot.serve = None,
         }
         if slot.owner.map(|o| o.0) == Some(conn) {
@@ -238,6 +263,7 @@ impl Router {
             if let Some((other, c, ev)) = next {
                 slot.owner = Some((c, other));
                 out.push(ev);
+                slot.pass_abs(out);
                 self.stats.handovers.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -254,7 +280,8 @@ impl Router {
             | Event::Lost { conn, .. }
             | Event::RateReport { conn, .. }
             | Event::ClockReset { conn, .. }
-            | Event::PositionUpdate { conn, .. } => *conn,
+            | Event::PositionUpdate { conn, .. }
+            | Event::Timing { conn, .. } => *conn,
             _ => return,
         };
         let Some(&(key, src)) = self.conn_key.get(&conn) else {
@@ -307,6 +334,12 @@ impl Router {
                 }
             }
             Event::PositionUpdate { lat, lon, alt, .. } => out.push(Event::PositionUpdate { conn: owner, lat, lon, alt }),
+            Event::Timing { abs, .. } => {
+                if src == Src::Feed {
+                    slot.abs = abs;
+                }
+                out.push(Event::Timing { conn: owner, abs });
+            }
             ev if from_owner => out.push(ev),
             _ => {
                 st.secondary_dropped.fetch_add(1, Ordering::Relaxed);

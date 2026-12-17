@@ -659,7 +659,7 @@ mod tests {
         }
         let cfg = crate::relay::FeedConfig {
             cells: vec![("a".into(), "x:1".into()), ("b".into(), "y:1".into())],
-            receivers_url: String::new(),
+            registries: Vec::new(),
             adapter: Default::default(),
         };
         let fs = FeedStats::new(&cfg);

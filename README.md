@@ -103,7 +103,7 @@ Every flag also reads an environment variable (`MLAT_NG_*`, see `--help`).
 |---|---|
 | 30100 | mlat-client connections (PROXY v1 line accepted) |
 | 31003 | BaseStation (SBS) MSG,3 results, mlat-server's layout; Mode A/C tracks as `~F0xxxx` |
-| 9100 | `/metrics` (Prometheus), `/state.json`, `/healthz`, `/receivers.json` (receiver positions by UUID; keep this port private), `/clients.json` (served feeders in mlat-server's clients.json layout, source addresses included; keep this port private) |
+| 9100 | `/metrics` (Prometheus), `/state.json`, `/healthz`, `/receivers.json` (receiver positions by UUID; keep this port private), `/clients.json` (served feeders in mlat-server's clients.json layout, source addresses included; keep this port private), `/abs.json` (GPS-timed receivers, see below) |
 | 31004 | bench SBS output, feed mode only (`--bench-sbs-listen`) |
 
 ### Feed mode
@@ -112,9 +112,59 @@ Every flag also reads an environment variable (`MLAT_NG_*`, see `--help`).
 readsb-ingest's receiver-tagged Beast output, multilaterated with no
 mlat-client involved (receiver positions from `--feed-receivers-url`, the
 primary instance's `/receivers.json`; more registries can follow after a comma,
-and on the same receiver id the later one wins). With `--bench-sbs-listen`, positions of
+and on the same receiver id the later one wins). Each registry is re-read every
+60 s, or every SECONDS with a `URL@SECONDS` suffix, e.g.
+`http://mlat-ng:9100/receivers.json,http://gateway:8080/receivers.json@10`.
+With `--bench-sbs-listen`, positions of
 aircraft that also broadcast ADS-B go to a separate port, so they can be
 scored against their own ADS-B. See [docs/PLAN.md](docs/PLAN.md#feed-input).
+
+### GPS-timed receivers (`--abs-time`)
+
+Hardware receivers with a GNSS-disciplined timebase can write GPS time into
+their Beast timestamps: a 12 MHz count of GPS nanoseconds since 1980-01-06
+(`ticks = ns * 12 / 1000`), modulo `0xFF0000000000` so that it never reaches
+readsb's marker values. It passes readsb and the feed adapter as any 12 MHz
+counter does. The device gateway's registry marks them, with `"clock"` still
+`"beast"` and one more field per entry:
+
+```json
+"time": {"gps": true, "sigma_ns": 30, "delay_ns": 12, "age_s": 4}
+```
+
+`sigma_ns` is the receiver's 1-sigma error against true GPS time, `delay_ns`
+its fixed receive-chain delay (its timestamps read that much late), `age_s`
+how long ago the gateway last heard its timing. A claim holds `30 - age_s`
+seconds from the fetch (so that registry wants `@10`); `"gps": false`, a
+missing or malformed object means "not GPS-timed", and instances without the
+flag ignore the field.
+
+With `--abs-time` (`MLAT_NG_ABS_TIME`, off by default), two receivers with
+valid claims get a known clock edge, `s_b - s_a = delay_b - delay_a` with
+variance `sigma_a^2 + sigma_b^2` and no drift, whether or not they ever heard
+the same ADS-B aircraft: no clock pair needs to converge first. Bridges still
+come from ordinary clock pairs only. Two GPS-timed receivers that do share
+ADS-B aircraft keep their clock pair as before, as a cross-check: while it is
+usable, each sync point compares its predicted offset with the known edge,
+and a deviation beyond max(5 sigma, 300 ns) at 10 sync points in a row makes
+the pair suspect (logged, counted): its known edge is not used until 10 in a
+row agree again. Off, GPS timing is never read and the output is what it was
+without it (`src/sim/abs.rs` checks byte for byte).
+
+`/abs.json` lists the receivers with valid claims (with how many of their
+pairs are checked and suspect: with three or more GPS-timed receivers in
+common view, a wrong delay is the receiver in every suspect pair) and, per
+GPS-GPS pair (`a` the lower id), the comparisons so far: `n`, `mean_dev_ns`
+and `std_dev_ns` of the deviation (predicted offset minus `expected_ns` =
+`delay_b - delay_a`), the latest one, and `suspect`. The mean is the delay
+calibration read from live traffic. The cross-check needs ADS-B aircraft in
+common: a pair that has none relies on the declared delays alone.
+
+| Metric | |
+|---|---|
+| `mlat_ng_abs_receivers`, `mlat_ng_abs_pairs`, `mlat_ng_abs_pairs_suspect` | receivers with valid GPS timing, GPS-GPS pairs cross-checked, suspect ones (every 10 s) |
+| `mlat_ng_abs_edges_total` | known clock edges offered to normalisation |
+| `mlat_ng_abs_checks_total`, `mlat_ng_abs_checks_over_total`, `mlat_ng_abs_suspect_events_total` | cross-check comparisons, those beyond the limit, pairs turned suspect |
 
 ### Serving with a warm standby
 
@@ -195,7 +245,8 @@ Runs the real feed adapter and engine on captures of the 4906 stream
 ingest pod) on a simulated clock, and prints clock-sync figures, the bench
 (error of ADS-B aircraft multilaterated from their non-ADS-B replies) and the
 Mode-S-only output. Captures and registries hold feeder identities and
-positions: keep them out of the repository.
+positions: keep them out of the repository. With `--abs-time`, GPS timing in
+the registry file holds for the whole replay.
 
 ## Layout
 
@@ -204,6 +255,7 @@ positions: keep them out of the repository.
 | `src/proto/` | wire protocol: PROXY, handshake, none/zlib/zlib2 framing, message parsing (network threads) |
 | `src/modes/` | Mode S / ADS-B / Mode A/C decoding |
 | `src/clock.rs` | per-pair clock Kalman filter |
+| `src/abstime.rs` | known clock edges between GPS-timed receivers and their cross-check (`--abs-time`) |
 | `src/norm.rs` | joint least-squares timestamp normalisation, transmission clustering |
 | `src/solver.rs` | position solve with full time covariance |
 | `src/track.rs` | EKF tracks with fix and direct TDOA updates |

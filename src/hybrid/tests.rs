@@ -398,3 +398,25 @@ fn a_feed_joining_or_leaving_tells_the_client_owner() {
     r.on_event(Src::Feed, feed_ev(101, None), &mut out);
     assert!(out.is_empty());
 }
+
+#[test]
+fn a_withdrawn_claim_stays_withdrawn_through_a_handover() {
+    let mut r = router();
+    let mut out = Vec::new();
+    r.on_event(Src::Feed, feed_ev(100, Some(gps(30.0))), &mut out);
+    r.on_event(Src::Client, conn_ev(1, Some(KEY)), &mut out);
+    // The registry withdraws it (the receiver lost GPS).
+    out.clear();
+    r.on_event(Src::Feed, timing(100, None), &mut out);
+    assert_eq!(claims(&out), vec![(1, None)]);
+    // Back to the feed: its Connect has the claim it connected with, the
+    // withdrawal follows.
+    out.clear();
+    r.on_event(Src::Client, Event::Disconnect { conn: 1 }, &mut out);
+    assert_eq!(shape(&out), vec![("disconnect", 1), ("connect", 100), ("timing", 100)]);
+    assert_eq!(claims(&out), vec![(100, None)]);
+    // The client again: its Connect has none, and none is due.
+    out.clear();
+    r.on_event(Src::Client, conn_ev(2, Some(KEY)), &mut out);
+    assert_eq!(shape(&out), vec![("disconnect", 100), ("connect", 2)]);
+}

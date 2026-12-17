@@ -17,9 +17,17 @@
 //! pair's predicted theta with the known edge (`PairCheck::observe`): a
 //! deviation beyond max(5 sigma, 300 ns) for `SUSPECT_AFTER` points in a row
 //! makes the pair suspect, and its known edge is not used until
-//! `CLEAR_AFTER` points in a row agree again. The running mean and spread of
-//! the deviation, per pair, are the receive-chain delay calibration read from
-//! live traffic (`/abs.json`).
+//! `CLEAR_AFTER` points in a row agree again, or until the declared delays
+//! change. A suspect pair does not expire with time and is kept across
+//! restarts (next to the survey file). The running mean and spread of the
+//! deviation, per pair, are the receive-chain delay calibration read from
+//! live traffic (`/abs.json`); they start over when the declared delays move.
+//!
+//! Boards. A receiver in `BOARD_SUSPECT_PAIRS` suspect pairs, or with at
+//! least half of its (at least `BOARD_MIN_CHECKED`) checked pairs suspect,
+//! is excluded: no known edge at all, in pairs without aircraft in common
+//! too, until none of its pairs is suspect any more or its declared delay
+//! changes (`board_suspect`, engine `render_abs`).
 //!
 //! With the flag off nothing here runs: claims are kept on the receivers but
 //! never read, and every output is what it was without them.
@@ -33,8 +41,30 @@ pub const DEV_FLOOR: f64 = 300e-9;
 pub const SUSPECT_AFTER: u32 = 10;
 /// Consecutive agreeing sync points that clear it.
 pub const CLEAR_AFTER: u32 = 10;
-/// A pair's check is forgotten after this long without a comparison (s).
+/// A pair's check is forgotten after this long without a comparison (s),
+/// unless it is suspect.
 pub const KEEP: f64 = 3600.0;
+/// Declared delays that moved by more than this (s) start a pair's check
+/// over, and clear a suspect pair or board.
+pub const EXPECTED_MOVE: f64 = 1e-9;
+/// A board in this many suspect pairs is excluded...
+pub const BOARD_SUSPECT_PAIRS: usize = 2;
+/// ...and so is one with at least half of its checked pairs suspect, from
+/// this many checked pairs.
+pub const BOARD_MIN_CHECKED: usize = 2;
+
+/// Whether a board with `suspect` suspect pairs out of `checked` is excluded.
+pub fn board_suspect(suspect: usize, checked: usize) -> bool {
+    suspect >= BOARD_SUSPECT_PAIRS || (suspect > 0 && checked >= BOARD_MIN_CHECKED && 2 * suspect >= checked)
+}
+
+/// An excluded board: its declared delay when it was excluded (None: no
+/// valid claim then) and since when (wall time).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoardMark {
+    pub delay: Option<f64>,
+    pub since: f64,
+}
 
 /// A member's GPS timing in one group (engine `freeze`): its delay, its
 /// variance, and its identity (the coverage id, stable across reconnects).
@@ -69,7 +99,9 @@ pub struct PairCheck {
     pub suspect: bool,
     /// Times it became suspect.
     pub flagged: u64,
-    /// The latest comparison: expected edge, deviation, its sigma, wall time.
+    /// The expected edge (delay_higher - delay_lower) this series of
+    /// comparisons is judged against; the latest deviation, its sigma, and
+    /// wall time.
     pub expected: f64,
     pub dev: f64,
     pub sigma: f64,
@@ -82,15 +114,45 @@ impl PairCheck {
         (DEV_SIGMAS * sigma).max(DEV_FLOOR)
     }
 
+    /// A suspect pair as saved by the last run: judged against `expected`.
+    pub fn restored(expected: f64, flagged: u64, now: f64) -> PairCheck {
+        PairCheck { suspect: true, expected, flagged, updated: now, ..Default::default() }
+    }
+
+    /// Start over for a new expected edge (the declared delays moved): no
+    /// comparisons, not suspect. True when it was suspect.
+    pub fn rebase(&mut self, expected: f64) -> bool {
+        let was = self.suspect;
+        (self.n, self.mean, self.m2, self.bad_run, self.good_run, self.suspect) = (0, 0.0, 0.0, 0, 0, false);
+        self.expected = expected;
+        was
+    }
+
     /// One comparison of the pair's predicted theta with the known edge:
     /// `dev` = theta - `expected`, `sigma` = sqrt(model variance + both
-    /// claims' variances).
+    /// claims' variances). Not a number: ignored.
     pub fn observe(&mut self, dev: f64, sigma: f64, expected: f64, now: f64) -> Change {
+        if !(dev.is_finite() && sigma.is_finite() && expected.is_finite()) {
+            return Change::None;
+        }
+        if self.n == 0 && !self.suspect {
+            self.expected = expected;
+        }
+        let rebased = (expected - self.expected).abs() > EXPECTED_MOVE && self.rebase(expected);
+        let change = self.compare(dev, sigma, now);
+        if rebased && change == Change::None {
+            Change::Cleared
+        } else {
+            change
+        }
+    }
+
+    fn compare(&mut self, dev: f64, sigma: f64, now: f64) -> Change {
         self.n += 1;
         let d = dev - self.mean;
         self.mean += d / self.n as f64;
         self.m2 += d * (dev - self.mean);
-        (self.expected, self.dev, self.sigma, self.updated) = (expected, dev, sigma, now);
+        (self.dev, self.sigma, self.updated) = (dev, sigma, now);
         if dev.abs() > Self::limit(sigma) {
             self.good_run = 0;
             self.bad_run += 1;
@@ -177,5 +239,59 @@ mod tests {
         assert!((c.mean() - 25e-9).abs() < 1e-18);
         assert!((c.std() - 12.909_944e-9).abs() < 1e-14, "{}", c.std());
         assert_eq!((c.expected, c.dev, c.updated), (5e-9, 40e-9, 3.0));
+        // Within 1 ns of the same expected edge: the same series.
+        c.observe(20e-9, 30e-9, 5.5e-9, 4.0);
+        assert_eq!(c.n, 5);
+        // The declared delays moved: it starts over.
+        assert_eq!(c.observe(-30e-9, 30e-9, 9e-9, 5.0), Change::None);
+        assert_eq!((c.n, c.mean(), c.std(), c.expected), (1, -30e-9, 0.0, 9e-9));
+    }
+
+    #[test]
+    fn not_a_number_changes_nothing() {
+        let mut c = PairCheck::default();
+        for i in 0..SUSPECT_AFTER {
+            c.observe(1e-6, 30e-9, 0.0, i as f64);
+        }
+        assert!(c.suspect);
+        let before = (c.n, c.mean(), c.std(), c.updated);
+        for (dev, sigma) in [(f64::NAN, 30e-9), (0.0, f64::NAN), (f64::INFINITY, 30e-9), (0.0, f64::INFINITY)] {
+            for _ in 0..CLEAR_AFTER {
+                assert_eq!(c.observe(dev, sigma, 0.0, 99.0), Change::None);
+            }
+        }
+        assert!(c.suspect, "still suspect");
+        assert_eq!(before, (c.n, c.mean(), c.std(), c.updated));
+        assert_eq!(c.observe(0.0, 30e-9, f64::NAN, 99.0), Change::None);
+        assert_eq!(c.n, before.0);
+    }
+
+    #[test]
+    fn new_declared_delays_clear_a_suspect_pair() {
+        let mut c = PairCheck::default();
+        for i in 0..SUSPECT_AFTER {
+            c.observe(2e-6, 30e-9, 40e-9, i as f64);
+        }
+        assert!(c.suspect);
+        // Same delays, still off: still suspect.
+        assert_eq!(c.observe(2e-6, 30e-9, 40.5e-9, 20.0), Change::None);
+        assert!(c.suspect);
+        // Corrected delays: cleared at the first comparison against them.
+        assert_eq!(c.observe(0.0, 30e-9, 2040e-9, 21.0), Change::Cleared);
+        assert!(!c.suspect && c.n == 1 && c.flagged == 1);
+        // Directly (no comparison needed): rebase.
+        let mut d = PairCheck { suspect: true, expected: 1e-6, ..Default::default() };
+        assert!(d.rebase(0.0) && !d.suspect);
+    }
+
+    #[test]
+    fn a_board_is_excluded_by_two_suspect_pairs_or_half_of_its_checked_ones() {
+        assert!(!board_suspect(0, 0) && !board_suspect(0, 5));
+        // One pair alone says only that the two disagree.
+        assert!(!board_suspect(1, 1));
+        assert!(board_suspect(1, 2));
+        assert!(!board_suspect(1, 3));
+        assert!(board_suspect(2, 10));
+        assert!(board_suspect(2, 2));
     }
 }

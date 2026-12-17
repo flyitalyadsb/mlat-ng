@@ -56,17 +56,22 @@ pub struct FeedConfig {
 /// followed by `@SECONDS`, how often it is re-read (default 60). The device
 /// gateway's registry is small and carries GPS timing claims that hold 30 s:
 /// `http://mlat-ng:9100/receivers.json,http://gateway:8080/receivers.json@10`.
+/// Only digits (and a point) after the last '@' of the last path segment are
+/// a refresh; any other '@' is part of the URL. A refresh outside 1..3600 s
+/// is an error.
 pub fn registry_sources(s: &str) -> anyhow::Result<Vec<(String, Duration)>> {
     s.split(',')
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .map(|u| match u.rsplit_once('@') {
-            None => Ok((u.to_string(), REGISTRY_EVERY)),
-            Some((url, secs)) => {
-                let v: f64 = secs.trim().parse().map_err(|_| anyhow::anyhow!("registry URL must be URL[@SECONDS]: {u}"))?;
-                anyhow::ensure!((1.0..=3600.0).contains(&v), "registry refresh must be 1..3600 s: {u}");
-                Ok((url.trim().to_string(), Duration::from_secs_f64(v)))
-            }
+        .map(|u| {
+            let last = &u[u.rfind('/').map_or(0, |i| i + 1)..];
+            let refresh = last.rsplit_once('@').map(|(_, secs)| secs).filter(|secs| {
+                !secs.is_empty() && secs.bytes().all(|c| c.is_ascii_digit() || c == b'.') && secs.parse::<f64>().is_ok()
+            });
+            let Some(secs) = refresh else { return Ok((u.to_string(), REGISTRY_EVERY)) };
+            let v: f64 = secs.parse()?;
+            anyhow::ensure!((1.0..=3600.0).contains(&v), "registry refresh must be 1..3600 s: {u}");
+            Ok((u[..u.len() - secs.len() - 1].to_string(), Duration::from_secs_f64(v)))
         })
         .collect()
 }
@@ -219,10 +224,12 @@ async fn fetch_registry(
 ) {
     let retry = REGISTRY_RETRY.min(every);
     loop {
+        // GPS timing claims hold from the request, not its answer: a slow
+        // one must not stretch them (registry::abs_of).
+        let fetched = unix_now();
         match http_get(&url).await.and_then(|b| Ok(serde_json::from_str::<registry::Doc>(&b)?)) {
             Ok(doc) => {
-                // GPS timing claims hold from now (registry::abs_of).
-                let reg = registry::parse(&doc, unix_now());
+                let reg = registry::parse(&doc, fetched);
                 let empty = reg.is_empty();
                 stats.registry_ok_ms.store((unix_now() * 1000.0) as u64, Ordering::Relaxed);
                 if out.send((source, reg)).await.is_err() {

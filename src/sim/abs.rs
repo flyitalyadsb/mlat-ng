@@ -249,8 +249,8 @@ fn mixed_network_with_abs_time_is_no_worse_and_its_gps_pairs_agree() {
 #[test]
 fn a_wrong_declared_delay_is_caught_by_the_cross_check() {
     // One GPS-timed receiver declares a delay 2 us off: its three GPS pairs
-    // turn suspect, their known edges go, the positions stay as good as
-    // without the flag.
+    // turn suspect and the receiver is excluded from known edges, the
+    // positions stay as good as without the flag.
     let base = AbsSim { wrong_delay: Some((0, 2e-6)), ..AbsSim::new(43, 4, 4) };
     let (off, on) = std::thread::scope(|sc| {
         let off = sc.spawn(|| run_abs_sim(AbsSim { abs_time: false, ..base }));
@@ -267,6 +267,11 @@ fn a_wrong_declared_delay_is_caught_by_the_cross_check() {
     let mut expected: Vec<(String, u64)> = (0..4).map(|i| (format!("{:016x}", 0x1000 + i), if i == 0 { 3 } else { 1 })).collect();
     expected.sort();
     assert_eq!(suspect, expected);
+    // ...and excludes it: no known edges for it at all; the other three
+    // (one suspect pair out of three each) keep theirs.
+    let excluded: Vec<&str> = doc["boards_suspect"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(excluded, vec!["0000000000001000"]);
+    assert_eq!((get(&on.stats.abs_boards_suspect), get(&on.stats.abs_board_events)), (1, 1));
     assert!(n_on >= 100 && p50_on <= p50_off + 10.0 && p90_on <= 1.2 * p90_off, "off {p50_off}/{p90_off} on {p50_on}/{p90_on}");
 }
 

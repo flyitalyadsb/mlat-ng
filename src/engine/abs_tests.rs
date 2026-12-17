@@ -194,7 +194,9 @@ fn a_pair_that_disagrees_is_suspect_until_it_agrees_again() {
     e.drop_pairs(a);
     assert_eq!(edge_of(&e, &[a, b], NOW + 6.0), None);
 
-    // The delay corrected: ten agreeing sync points clear it.
+    // The delay corrected: the pair starts over, no longer suspect (ten
+    // agreeing sync points with the same delays would clear it too,
+    // abstime.rs).
     e.handle_at(Event::Timing { conn: 2, abs: Some(gps(40.0, 30.0, valid)) }, NOW + 7.0);
     sync(&mut e, a, b, &off, 120.0, 15 + abstime::CLEAR_AFTER as usize, NOW + 7.0);
     assert!(close(edge_of(&e, &[a, b], NOW + 30.0), 40e-9, 1800e-18));
@@ -216,4 +218,152 @@ fn with_the_flag_off_nothing_is_checked() {
     // The ordinary pair, as always.
     let (theta, _, _) = edge_at(&e, &[a, b], GPS_S + 119.9, NOW).unwrap();
     assert!(theta.abs() < 5e-9);
+}
+
+/// A GPS-timed board with identity `id`, its claim valid for long.
+fn board(e: &mut Engine, conn: ConnId, id: u64, delay_ns: f64) -> RxKey {
+    connect(e, conn, info(id, Some(gps(delay_ns, 30.0, NOW + 1e6))))
+}
+
+/// `n` comparisons of the pair of boards `a`, `b` (all delays 0): agreeing,
+/// or 2 us off.
+fn judge(e: &mut Engine, a: u64, b: u64, agree: bool, n: u32, now: f64) {
+    let c = e.abs_pairs.entry(pair_key(a, b)).or_default();
+    for _ in 0..n {
+        c.observe(if agree { 0.0 } else { 2e-6 }, 50e-9, 0.0, now);
+    }
+}
+
+fn boards_suspect(e: &Engine) -> Vec<u64> {
+    let mut v: Vec<u64> = e.abs_boards.keys().copied().collect();
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn a_board_in_two_suspect_pairs_gets_no_known_edges_at_all() {
+    let mut e = engine(true);
+    let k: Vec<RxKey> = (1..=5).map(|i| board(&mut e, i, i, 0.0)).collect();
+    // Board 1 disagrees with 2 and 3; 2, 3 and 4 agree with each other; 5
+    // shares no aircraft with anyone.
+    judge(&mut e, 1, 2, false, abstime::SUSPECT_AFTER, NOW);
+    judge(&mut e, 1, 3, false, abstime::SUSPECT_AFTER, NOW);
+    for (a, b) in [(2, 3), (2, 4), (3, 4)] {
+        judge(&mut e, a, b, true, 20, NOW);
+    }
+    e.tick_at(NOW, true);
+    assert_eq!(boards_suspect(&e), vec![1], "2 and 3 are in one suspect pair out of three");
+    // No known edge for it, with a board it was never compared with either.
+    assert_eq!(edge_of(&e, &[k[0], k[4]], NOW), None);
+    assert_eq!(edge_of(&e, &[k[0], k[3]], NOW), None);
+    assert!(close(edge_of(&e, &[k[1], k[4]], NOW), 0.0, 1800e-18));
+    let j = abs_json(&e);
+    assert_eq!(j["boards_suspect"][0]["id"], "0000000000000001");
+    let flags: Vec<bool> = j["receivers"].as_array().unwrap().iter().map(|r| r["board_suspect"].as_bool().unwrap()).collect();
+    assert_eq!(flags, vec![true, false, false, false, false]);
+    assert_eq!(j["receivers"][0]["pairs_suspect"], 2);
+    assert_eq!(e.stats.abs_boards_suspect.load(Ordering::Relaxed), 1);
+    assert_eq!(e.stats.abs_board_events.load(Ordering::Relaxed), 1);
+
+    // Hours without a comparison: the agreeing pairs are forgotten, the
+    // suspect ones and the board are not.
+    let later = NOW + 3.0 * abstime::KEEP;
+    e.tick_at(later, true);
+    let mut left: Vec<_> = e.abs_pairs.iter().map(|(k, c)| (*k, c.suspect)).collect();
+    left.sort_unstable();
+    assert_eq!(left, vec![((1, 2), true), ((1, 3), true)]);
+    assert_eq!(boards_suspect(&e), vec![1]);
+    assert_eq!(edge_of(&e, &[k[0], k[4]], later), None);
+
+    // Its declared delay corrected: its pairs start over, it is back.
+    e.handle_at(Event::Timing { conn: 1, abs: Some(gps(40.0, 30.0, later + 30.0)) }, later);
+    e.tick_at(later + 10.0, true);
+    assert!(boards_suspect(&e).is_empty());
+    assert!(e.abs_pairs.values().all(|c| !c.suspect && c.n == 0 && (c.expected + 40e-9).abs() < 1e-15));
+    assert!(close(edge_of(&e, &[k[0], k[4]], later + 10.0), -40e-9, 1800e-18));
+    assert_eq!(e.stats.abs_boards_suspect.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn half_of_its_checked_pairs_suspect_excludes_a_board_until_they_clear() {
+    let mut e = engine(true);
+    let k: Vec<RxKey> = (1..=3).map(|i| board(&mut e, i, i, 0.0)).collect();
+    judge(&mut e, 1, 2, false, abstime::SUSPECT_AFTER, NOW);
+    judge(&mut e, 2, 3, true, 20, NOW);
+    e.tick_at(NOW, true);
+    // 2: one of two; 1: one of one (one pair alone does not say which).
+    // (With three boards in all, one wrong one makes the other two "one of
+    // two" as well: all three lose their known edges.)
+    assert_eq!(boards_suspect(&e), vec![2]);
+    assert_eq!(edge_of(&e, &[k[1], k[2]], NOW), None);
+    assert_eq!(edge_of(&e, &[k[0], k[1]], NOW), None);
+    assert!(edge_of(&e, &[k[0], k[2]], NOW).is_some());
+    // Ten agreeing comparisons with the same delays: the pair clears, and
+    // with it the board.
+    judge(&mut e, 1, 2, true, abstime::CLEAR_AFTER, NOW + 5.0);
+    e.tick_at(NOW + 10.0, true);
+    assert!(boards_suspect(&e).is_empty());
+    assert!(edge_of(&e, &[k[0], k[1]], NOW + 10.0).is_some() && edge_of(&e, &[k[1], k[2]], NOW + 10.0).is_some());
+}
+
+fn engine_with_file(path: &str, abs_time: bool, abs_first: bool) -> Engine {
+    let (out, _) = broadcast::channel(16);
+    let e = Engine::new(EngineConfig { shadow: true, mlat_delay: 1.0, holdout_every: 0 }, Arc::new(Stats::default()), out);
+    if abs_first {
+        e.with_abs_time(abs_time).with_survey_file(path)
+    } else {
+        e.with_survey_file(path).with_abs_time(abs_time)
+    }
+}
+
+#[test]
+fn suspect_pairs_and_boards_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("mlat-ng-abs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("survey.json.gz").to_string_lossy().to_string();
+    let mut e = engine_with_file(&path, true, false);
+    for i in 1..=4 {
+        board(&mut e, i, i, 0.0);
+    }
+    judge(&mut e, 1, 2, false, abstime::SUSPECT_AFTER, NOW);
+    judge(&mut e, 1, 3, false, abstime::SUSPECT_AFTER, NOW);
+    for (a, b) in [(2, 3), (2, 4), (3, 4)] {
+        judge(&mut e, a, b, true, 20, NOW);
+    }
+    e.tick_at(NOW, true);
+    assert_eq!(boards_suspect(&e), vec![1]);
+    e.save_state_now();
+
+    // Restarted (builders the other way round): the suspect pairs with the
+    // edge they were judged against, the excluded board; not the rest.
+    let mut e2 = engine_with_file(&path, true, true);
+    let mut pairs: Vec<_> = e2.abs_pairs.iter().map(|(k, c)| (*k, c.suspect, c.expected, c.flagged)).collect();
+    pairs.sort_by_key(|x| x.0);
+    assert_eq!(pairs, vec![((1, 2), true, 0.0, 1), ((1, 3), true, 0.0, 1)]);
+    assert_eq!(e2.abs_boards.get(&1).map(|m| m.delay), Some(Some(0.0)));
+    let k: Vec<RxKey> = [1, 2, 3, 5].into_iter().map(|i| board(&mut e2, i, i, 0.0)).collect();
+    let later = NOW + 3.0 * abstime::KEEP;
+    e2.tick_at(later, true);
+    assert_eq!(boards_suspect(&e2), vec![1]);
+    assert_eq!(edge_of(&e2, &[k[0], k[3]], later), None);
+    assert!(edge_of(&e2, &[k[1], k[3]], later).is_some());
+
+    // Without the flag nothing is read or written.
+    assert!(engine_with_file(&path, false, false).abs_pairs.is_empty());
+    let other = dir.join("other.json.gz").to_string_lossy().to_string();
+    engine_with_file(&other, false, false).save_state_now();
+    assert!(std::path::Path::new(&other).exists() && !std::path::Path::new(&format!("{other}.abs-suspect.json")).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_clock_reset_withdraws_the_claim_until_the_next_refresh() {
+    let mut e = engine(true);
+    let (a, b) = (board(&mut e, 1, 1, 0.0), board(&mut e, 2, 2, 0.0));
+    assert!(edge_of(&e, &[a, b], NOW).is_some());
+    e.handle_at(Event::ClockReset { conn: 1, reason: "jump" }, NOW);
+    assert!(e.rxs[&a].abs.is_none());
+    assert_eq!(edge_of(&e, &[a, b], NOW), None);
+    e.handle_at(Event::Timing { conn: 1, abs: Some(gps(0.0, 30.0, NOW + 30.0)) }, NOW + 1.0);
+    assert!(edge_of(&e, &[a, b], NOW + 1.0).is_some());
 }

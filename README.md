@@ -114,7 +114,9 @@ mlat-client involved (receiver positions from `--feed-receivers-url`, the
 primary instance's `/receivers.json`; more registries can follow after a comma,
 and on the same receiver id the later one wins). Each registry is re-read every
 60 s, or every SECONDS with a `URL@SECONDS` suffix, e.g.
-`http://mlat-ng:9100/receivers.json,http://gateway:8080/receivers.json@10`.
+`http://mlat-ng:9100/receivers.json,http://gateway:8080/receivers.json@10`
+(only digits after the last `@` of the last path segment are a refresh; any
+other `@` belongs to the URL).
 With `--bench-sbs-listen`, positions of
 aircraft that also broadcast ADS-B go to a separate port, so they can be
 scored against their own ADS-B. See [docs/PLAN.md](docs/PLAN.md#feed-input).
@@ -148,23 +150,38 @@ ADS-B aircraft keep their clock pair as before, as a cross-check: while it is
 usable, each sync point compares its predicted offset with the known edge,
 and a deviation beyond max(5 sigma, 300 ns) at 10 sync points in a row makes
 the pair suspect (logged, counted): its known edge is not used until 10 in a
-row agree again. Off, GPS timing is never read and the output is what it was
-without it (`src/sim/abs.rs` checks byte for byte).
+row agree again, or until the declared delays change. A suspect pair does not
+expire with time; with `MLAT_NG_SURVEY_FILE` set, suspect pairs (with the
+expected edge they were judged against) and excluded receivers are kept
+across restarts in `<survey file>.abs-suspect.json`.
+
+A receiver in 2 suspect pairs, or with at least half of its checked pairs
+(at least 2) suspect, is excluded: no known edges at all, with receivers it
+shares no aircraft with too, until none of its pairs is suspect or its
+declared delay changes (logged, counted). With only three GPS-timed
+receivers in common view, one wrong one excludes all three.
+
+Off, GPS timing is never read, nothing is saved, and the output is what it
+was without it (`src/sim/abs.rs` checks byte for byte). A clock reset
+(timestamps jumping) drops a receiver's claim until the next registry
+refresh.
 
 `/abs.json` lists the receivers with valid claims (with how many of their
-pairs are checked and suspect: with three or more GPS-timed receivers in
-common view, a wrong delay is the receiver in every suspect pair) and, per
-GPS-GPS pair (`a` the lower id), the comparisons so far: `n`, `mean_dev_ns`
-and `std_dev_ns` of the deviation (predicted offset minus `expected_ns` =
-`delay_b - delay_a`), the latest one, and `suspect`. The mean is the delay
-calibration read from live traffic. The cross-check needs ADS-B aircraft in
-common: a pair that has none relies on the declared delays alone.
+pairs are checked and suspect, and whether they are excluded), the excluded
+receivers (`boards_suspect`), and per GPS-GPS pair (`a` the lower id) the
+comparisons so far: `n`, `mean_dev_ns` and `std_dev_ns` of the deviation
+(predicted offset minus `expected_ns` = `delay_b - delay_a`), the latest one,
+and `suspect`. The mean is the delay calibration read from live traffic; it
+starts over when the declared delays move by more than 1 ns. The cross-check
+needs ADS-B aircraft in common: a pair that has none relies on the declared
+delays and on the exclusion of receivers caught by their other pairs.
 
 | Metric | |
 |---|---|
 | `mlat_ng_abs_receivers`, `mlat_ng_abs_pairs`, `mlat_ng_abs_pairs_suspect` | receivers with valid GPS timing, GPS-GPS pairs cross-checked, suspect ones (every 10 s) |
 | `mlat_ng_abs_edges_total` | known clock edges offered to normalisation |
 | `mlat_ng_abs_checks_total`, `mlat_ng_abs_checks_over_total`, `mlat_ng_abs_suspect_events_total` | cross-check comparisons, those beyond the limit, pairs turned suspect |
+| `mlat_ng_abs_boards_suspect`, `mlat_ng_abs_board_suspect_events_total` | receivers excluded from known edges now, exclusions so far |
 
 ### Serving with a warm standby
 

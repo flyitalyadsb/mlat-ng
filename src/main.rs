@@ -145,7 +145,8 @@ struct Args {
     /// registries after a comma (e.g. the device gateway's, for receivers with no mlat-client). On the
     /// same receiver id the later URL wins. Each is re-read every 60 s, or every SECONDS with a
     /// `URL@SECONDS` suffix (the device gateway's small registry carries GPS timing that holds 30 s:
-    /// `...,http://gateway:8080/receivers.json@10`).
+    /// `...,http://gateway:8080/receivers.json@10`); only digits after the last '@' of the last path
+    /// segment are a refresh, any other '@' is part of the URL. Read with --feed only.
     #[arg(long, default_value = "http://mlat-ng:9100/receivers.json", env = "MLAT_NG_FEED_RECEIVERS_URL")]
     feed_receivers_url: String,
     /// Keep 1 in N DF17 sync pairs (the same pairs at every receiver).
@@ -281,17 +282,21 @@ fn main() -> anyhow::Result<()> {
     eng = eng.with_abs_time(args.abs_time);
     let (q_tx, q_rx) = mpsc::channel(64);
     eng = eng.with_queries(q_rx);
-    let registries = relay::registry_sources(&args.feed_receivers_url)?;
-    let feed_cfg = (!cells.is_empty()).then(|| relay::FeedConfig {
-        cells: cells.clone(),
-        registries,
-        adapter: relay::adapter::AdapterConfig {
-            sync_every: args.feed_sync_every,
-            bench_every: args.feed_bench_every,
-            modes_only_after: args.feed_modes_only_after,
-            ..Default::default()
-        },
-    });
+    // The registry list matters (and is read) only with --feed.
+    let feed_cfg = if cells.is_empty() {
+        None
+    } else {
+        Some(relay::FeedConfig {
+            cells: cells.clone(),
+            registries: relay::registry_sources(&args.feed_receivers_url)?,
+            adapter: relay::adapter::AdapterConfig {
+                sync_every: args.feed_sync_every,
+                bench_every: args.feed_bench_every,
+                modes_only_after: args.feed_modes_only_after,
+                ..Default::default()
+            },
+        })
+    };
     let feed_stats = feed_cfg.as_ref().map(|c| Arc::new(relay::FeedStats::new(c)));
     anyhow::ensure!(!args.hybrid || feed_cfg.is_some(), "--hybrid needs --feed");
     let hybrid_stats = args.hybrid.then(|| Arc::new(hybrid::RouterStats::default()));
@@ -554,6 +559,8 @@ fn render_metrics(
     m("abs_checks_total", "counter", l(&s.abs_checks));
     m("abs_checks_over_total", "counter", l(&s.abs_checks_over));
     m("abs_suspect_events_total", "counter", l(&s.abs_suspect_events));
+    m("abs_boards_suspect", "gauge", l(&s.abs_boards_suspect));
+    m("abs_board_suspect_events_total", "counter", l(&s.abs_board_events));
     let snap = s.snapshot.lock().unwrap().clone();
     m("receivers", "gauge", snap.receivers as f64);
     m("receivers_suspect", "gauge", snap.receivers_suspect as f64);

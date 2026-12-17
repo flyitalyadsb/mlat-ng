@@ -435,7 +435,13 @@ fn registry_urls_carry_their_own_refresh() {
         ]
     );
     assert!(super::registry_sources("").unwrap().is_empty());
-    for bad in ["http://a/r.json@ten", "http://a/r.json@0", "http://a/r.json@-5", "http://a/r.json@99999"] {
+    // Any other '@' is part of the URL: never an error, the default refresh.
+    for url in ["http://user:pw@host/r.json", "http://user@host:9100/r.json", "http://a/r.json@ten", "http://a/r.json@-5", "http://a/r.json@.", "http://a/x@10/r.json"] {
+        assert_eq!(super::registry_sources(url).unwrap(), vec![(url.to_string(), super::REGISTRY_EVERY)], "{url}");
+    }
+    assert_eq!(super::registry_sources("http://u:p@gw/r.json@10").unwrap(), vec![("http://u:p@gw/r.json".to_string(), Duration::from_secs(10))]);
+    // A refresh, but out of range: an error.
+    for bad in ["http://a/r.json@0", "http://a/r.json@99999"] {
         assert!(super::registry_sources(bad).is_err(), "{bad}");
     }
 }

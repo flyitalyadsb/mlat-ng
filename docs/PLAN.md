@@ -200,7 +200,7 @@ mlat-proxy's backend pools; design A). A served region runs on two hybrid
 instances, each fed the hub's shadow copy of every feeder and the Beast
 feed, so both have the whole network warm. mlat-proxy serves the region
 from one of them and moves its feeders to the other when the first one
-fails its health check or announces a drain. The README has the `/readyz`
+fails its health check or announces a drain. [OPERATING.md](OPERATING.md#serving-with-a-warm-standby) has the `/readyz`
 contract, the flags and the metrics.
 
 - **M1, readiness and drain** (`src/ready.rs`): `/readyz` answers 200 only

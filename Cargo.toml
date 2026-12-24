@@ -3,7 +3,7 @@ name = "mlat-ng"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "FlyItalyADSB multilateration (MLAT) server: Mode S, one process for the whole network, wire-compatible with mlat-client"
+description = "Multilateration (MLAT) server for Mode S receivers, wire-compatible with mlat-client"
 repository = "https://github.com/flyitalyadsb/mlat-ng"
 homepage = "https://flyitalyadsb.com/en/"
 

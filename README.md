@@ -300,6 +300,11 @@ the registry file holds for the whole replay.
 `ghcr.io/flyitalyadsb/mlat-ng:sha-<commit>` and `:main`, built by
 [.github/workflows/build.yml](.github/workflows/build.yml) on every push to main.
 
+Releases are built by [.github/workflows/release.yml](.github/workflows/release.yml)
+from a version tag: Linux binaries for x86_64 and aarch64, and the image for
+amd64 and arm64. See [CHANGELOG.md](CHANGELOG.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Credits
 
 mlat-ng talks to [mlat-client](https://github.com/wiedehopf/mlat-client) and

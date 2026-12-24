@@ -396,14 +396,14 @@ fn mirror_start_finds_the_true_lobe() {
     // proves the case is a real two-lobe ambiguity, not a trivial one.
     let all: Vec<usize> = (0..4).collect();
     let mut plain = Problem::new(&inp, &all).unwrap();
-    plain.mirrors.clear();
+    plain.mirrors.set(Vec::new()).unwrap();
     let ghost = plain.multistart(&[guess], &guess, false).best.expect("ghost lobe is a valid-looking fit");
     assert!(geo::dist(&ghost.pos, &truth) > 50e3, "ghost {:?}", ecef_to_llh(ghost.pos));
     assert!(ghost.chi2 > 1.0, "ghost chi2 {}", ghost.chi2);
 
     // Mirrors alone (no algebraic starts) recover the true lobe ...
     let mut mirrored = Problem::new(&inp, &all).unwrap();
-    assert!(!mirrored.mirrors.is_empty());
+    assert!(!mirrored.mirrors().is_empty());
     let c = mirrored.multistart(&[guess], &guess, false).best.unwrap();
     assert!(geo::dist(&c.pos, &truth) < 1.0, "{:?}", ecef_to_llh(c.pos));
 

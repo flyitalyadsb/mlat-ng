@@ -24,6 +24,8 @@
 //! north is rotated by the meridian convergence (Δlon · sin lat), which at
 //! 300 km east of the origin is ~2.7 degrees, ~2.6 km over a 55 km path.
 
+use nalgebra::{Matrix2, Matrix3, Matrix3x2};
+
 use crate::geo::{dist, ecef_to_llh, Ecef, Enu};
 
 /// One 2-site measurement.
@@ -43,6 +45,8 @@ pub struct Rec2 {
     pub sd: f64,
     /// Aircraft height above the ellipsoid at `t`, metres.
     pub h: f64,
+    /// Standard deviation of the altitude constraint, metres.
+    pub height_sigma: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +55,8 @@ pub struct Solution {
     pub pos: Ecef,
     /// 1-sigma horizontal error from the fit, metres.
     pub err_h: f64,
+    /// ECEF covariance, absent when timing cannot constrain both horizontal axes.
+    pub cov: Option<Matrix3<f64>>,
     /// RMS of the normalised residuals.
     pub rms: f64,
     /// Total cost of the second-best basin (>= 20 km away) minus the best's:
@@ -176,26 +182,29 @@ fn timing_cost(f: &Frame, recs: &[Rec2], e: f64, n: f64) -> f64 {
     recs.iter().map(|r| soft(residual(f, r, e, n).0)).sum()
 }
 
+fn normal_equations(f: &Frame, recs: &[Rec2], x: [f64; 2]) -> ([[f64; 2]; 2], [f64; 2]) {
+    let (mut a, mut g) = ([[0.0; 2]; 2], [0.0; 2]);
+    for r in recs {
+        let (res, j) = residual(f, r, x[0], x[1]);
+        let w = 1.0 / (1.0 + (res / SOFT) * (res / SOFT)).sqrt();
+        for p in 0..2 {
+            g[p] += w * j[p] * res;
+            for q in 0..2 {
+                a[p][q] += w * j[p] * j[q];
+            }
+        }
+    }
+    (a, g)
+}
+
 /// Levenberg-Marquardt on the timing alone (soft-L1 by reweighting), within
-/// REFINE_BOUND of the start. Returns (e, n, normal matrix).
-fn refine(f: &Frame, recs: &[Rec2], start: [f64; 2]) -> ([f64; 2], [[f64; 2]; 2]) {
+/// REFINE_BOUND of the start. Returns the refined (east, north) coordinates.
+fn refine(f: &Frame, recs: &[Rec2], start: [f64; 2]) -> [f64; 2] {
     let mut x = start;
     let mut mu = 1e-3;
     let mut cost = timing_cost(f, recs, x[0], x[1]);
-    let mut normal = [[0.0; 2]; 2];
     for _ in 0..40 {
-        let (mut a, mut g) = ([[0.0; 2]; 2], [0.0; 2]);
-        for r in recs {
-            let (res, j) = residual(f, r, x[0], x[1]);
-            let w = 1.0 / (1.0 + (res / SOFT) * (res / SOFT)).sqrt();
-            for p in 0..2 {
-                g[p] += w * j[p] * res;
-                for q in 0..2 {
-                    a[p][q] += w * j[p] * j[q];
-                }
-            }
-        }
-        normal = a;
+        let (a, g) = normal_equations(f, recs, x);
         let mut improved = false;
         for _ in 0..8 {
             let (a00, a11) = (a[0][0] * (1.0 + mu), a[1][1] * (1.0 + mu));
@@ -224,7 +233,7 @@ fn refine(f: &Frame, recs: &[Rec2], start: [f64; 2]) -> ([f64; 2], [[f64; 2]; 2]
             break;
         }
     }
-    (x, normal)
+    x
 }
 
 /// Solve for the position at the last record's time, from the records and
@@ -241,10 +250,23 @@ pub fn solve(recs: &[Rec2], cov_cost: &dyn Fn(f64, f64) -> f64) -> Option<Soluti
     // Coarse grid on the timing.
     let k = (GRID_HALF / GRID_STEP) as i32;
     let mut grid: Vec<(f64, f64, f64)> = Vec::with_capacity(((2 * k + 1) * (2 * k + 1)) as usize);
+    let mut best_seen = f64::INFINITY;
     for i in -k..=k {
         for j in -k..=k {
             let (e, n) = (i as f64 * GRID_STEP, j as f64 * GRID_STEP);
-            grid.push((timing_cost(&f, recs, e, n), e, n));
+            let limit = best_seen + CANDIDATE_COST;
+            let mut cost = 0.0;
+            for record in recs {
+                cost += soft(residual(&f, record, e, n).0);
+                // Every remaining term is nonnegative. The final cutoff can only fall.
+                if cost > limit {
+                    break;
+                }
+            }
+            if cost <= limit {
+                best_seen = best_seen.min(cost);
+                grid.push((cost, e, n));
+            }
         }
     }
     let best_t = grid.iter().map(|g| g.0).fold(f64::INFINITY, f64::min);
@@ -270,29 +292,48 @@ pub fn solve(recs: &[Rec2], cov_cost: &dyn Fn(f64, f64) -> f64) -> Option<Soluti
         }
     }
     // Refine each basin on the timing; judge them on timing + coverage.
-    let mut basins: Vec<(f64, [f64; 2], [[f64; 2]; 2])> = starts
+    let mut basins: Vec<(f64, [f64; 2])> = starts
         .iter()
         .map(|s| {
-            let (x, normal) = refine(&f, recs, *s);
+            let x = refine(&f, recs, *s);
             let (lat, lon) = f.latlon(x[0], x[1]);
-            (timing_cost(&f, recs, x[0], x[1]) + cov_cost(lat, lon), x, normal)
+            (timing_cost(&f, recs, x[0], x[1]) + cov_cost(lat, lon), x)
         })
         .collect();
     basins.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (best_cost, x, a) = basins.first().cloned()?;
+    let (best_cost, x) = basins.first().cloned()?;
     let margin = basins
         .iter()
         .skip(1)
         .find(|b| ((b.1[0] - x[0]).powi(2) + (b.1[1] - x[1]).powi(2)).sqrt() > BASIN_SEP)
         .map(|b| b.0 - best_cost)
         .unwrap_or(NO_RIVAL);
-    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-    let err_h = if det > 0.0 { ((a[0][0] + a[1][1]) / det).sqrt() } else { f64::INFINITY };
+    let pos = f.pos(x[0], x[1], last.h);
+    let local = Enu::at(pos);
+    let rot = Matrix3::from_fn(|i, j| local.r[i][j]);
+    let (a, _) = normal_equations(&f, recs, x);
+    let normal = Matrix2::from_fn(|i, j| a[i][j]);
+    let covariance = normal.cholesky().map(|chol| {
+        // Jacobian of Frame::pos at the winning point, then project onto
+        // east and north at the aircraft. Height is a separate observation.
+        let tangent = Matrix3x2::from_fn(|i, j| {
+            let axis = if j == 0 { f.e[i] } else { f.n[i] };
+            axis - x[j] / (R_EARTH + last.h) * f.u[i]
+        });
+        let jac = rot.fixed_rows::<2>(0) * tangent;
+        let en = jac * chol.inverse() * jac.transpose();
+        let mut enu = Matrix3::zeros();
+        enu.fixed_view_mut::<2, 2>(0, 0).copy_from(&en);
+        enu[(2, 2)] = last.height_sigma.powi(2);
+        (en.trace().sqrt(), rot.transpose() * enu * rot)
+    });
+    let err_h = covariance.as_ref().map_or(f64::INFINITY, |(err, _)| *err);
     let rms = (recs.iter().map(|r| residual(&f, r, x[0], x[1]).0.powi(2)).sum::<f64>()
         / recs.len() as f64)
         .sqrt();
     Some(Solution {
-        pos: f.pos(x[0], x[1], last.h),
+        pos,
+        cov: covariance.map(|(_, cov)| cov),
         err_h,
         rms,
         margin,

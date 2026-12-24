@@ -32,7 +32,7 @@ fn flight(ra: Ecef, rb: Ecef, end: Llh, vel: [f64; 2], span: f64, sd: f64, seed:
         l.alt = end.alt;
         let p = llh_to_ecef(l);
         let off = [vel[0] * dt, vel[1] * dt];
-        out.push(Rec2 { t, off, ra, rb, d: dist(&p, &rb) - dist(&p, &ra) + sd * z.next(), sd, h: end.alt });
+        out.push(Rec2 { t, off, ra, rb, d: dist(&p, &rb) - dist(&p, &ra) + sd * z.next(), sd, h: end.alt, height_sigma: 75.0 });
         t += 5.0;
     }
     out
@@ -51,6 +51,14 @@ fn motion_pins_the_point_on_the_hyperbola() {
     assert!(err_km(&s, end) < 1.5, "error {:.2} km", err_km(&s, end));
     assert!(s.rms < 2.0, "rms {}", s.rms);
     assert!(s.err_h < 3000.0, "err_h {}", s.err_h);
+    let local = Enu::at(s.pos);
+    let rot = Matrix3::from_fn(|i, j| local.r[i][j]);
+    let enu = rot * s.cov.unwrap() * rot.transpose();
+    let horizontal = enu.fixed_view::<2, 2>(0, 0);
+    assert!(horizontal.determinant() > 0.0);
+    assert!((horizontal.trace().sqrt() - s.err_h).abs() < 1e-8);
+    assert!(horizontal[(0, 1)].abs() > 0.01 * horizontal.trace());
+    assert!((enu[(2, 2)] - 75.0f64.powi(2)).abs() < 1e-6);
     assert_eq!(s.n, recs.len());
     assert!((s.span - 240.0).abs() < 1e-6);
 }

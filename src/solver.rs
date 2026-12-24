@@ -93,6 +93,8 @@
 //!   falling below -500 m are rejected as specified: the engine should pass
 //!   the Mode S altitude whenever it has one.
 
+use std::cell::OnceCell;
+
 use nalgebra::{DMatrix, Matrix3, Matrix4, SymmetricEigen, Vector4};
 
 use crate::geo::{self, Ecef, Llh, C_AIR};
@@ -279,7 +281,24 @@ pub fn solve(inp: &SolveInput) -> Option<Fix> {
     for &i in &best.idx {
         used[i] = true;
     }
-    Some(Fix { pos: best.pos, cov, t0: best.t0, chi2: best.chi2, dof: best.dof, err_h, gdop: best.gdop, used })
+    Some(Fix { pos: best.pos, cov, t0: best.t0, chi2: best.chi2, dof: best.dof, err_h, gdop: gdop(inp, &best), used })
+}
+
+/// Unit-weight dilution of precision for the final retained geometry.
+fn gdop(inp: &SolveInput, best: &Cand) -> f64 {
+    let mut normal = Matrix4::zeros();
+    for &i in &best.idx {
+        let d3 = sub3(&best.pos, &inp.meas[i].rx);
+        let d = norm3(&d3).max(1e-6);
+        let row = Vector4::new(d3[0] / d, d3[1] / d, d3[2] / d, 1.0);
+        normal += row * row.transpose();
+    }
+    if inp.alt.is_some() {
+        let up = up_vector(&geo::ecef_to_llh(best.pos));
+        let row = Vector4::new(up[0], up[1], up[2], 0.0);
+        normal += row * row.transpose();
+    }
+    normal.cholesky().map(|c| c.inverse().trace().sqrt()).unwrap_or(f64::INFINITY)
 }
 
 /// One least-squares problem: a subset of the measurements, whitened.
@@ -303,7 +322,7 @@ struct Problem {
     u: Vec<f64>,
     alt: Option<(f64, f64)>,
     /// Mirror planes as (point, unit normal), relative coordinates.
-    mirrors: Vec<([f64; 3], [f64; 3])>,
+    mirrors: OnceCell<Vec<([f64; 3], [f64; 3])>>,
     /// Per measurement, per iteration: unwhitened [line-of-sight unit vector
     /// (3), residual]. Allocated once per problem.
     raw: Vec<[f64; 4]>,
@@ -345,7 +364,6 @@ struct Cand {
     err_h: f64,
     /// 1-sigma semi-major axis of the horizontal error ellipse, m.
     major: f64,
-    gdop: f64,
     idx: Vec<usize>,
 }
 
@@ -384,7 +402,6 @@ impl Problem {
             }
         }
         let u = (0..k).map(|i| linv[at(i, 0)..=at(i, i)].iter().sum()).collect();
-        let mirrors = mirror_planes(&rx, &origin);
         Some(Problem {
             origin,
             idx: idx.to_vec(),
@@ -395,7 +412,7 @@ impl Problem {
             linv,
             u,
             alt: inp.alt,
-            mirrors,
+            mirrors: OnceCell::new(),
             raw: vec![[0.0; 4]; k],
         })
     }
@@ -548,21 +565,6 @@ impl Problem {
             return None;
         }
 
-        // GDOP: same geometry, unit weights, position + offset unknowns.
-        let mut h = Matrix4::zeros();
-        for rxi in &self.rx {
-            let d3 = sub3(&p_rel, rxi);
-            let d = norm3(&d3).max(1e-6);
-            let j = Vector4::new(d3[0] / d, d3[1] / d, d3[2] / d, 1.0);
-            h += j * j.transpose();
-        }
-        if self.alt.is_some() {
-            let up = up_vector(&llh);
-            let j = Vector4::new(up[0], up[1], up[2], 0.0);
-            h += j * j.transpose();
-        }
-        let gdop = h.cholesky().map(|c| c.inverse().trace().sqrt()).unwrap_or(f64::INFINITY);
-
         Some(Cand {
             pos,
             cov3,
@@ -571,7 +573,6 @@ impl Problem {
             dof: self.dof(),
             err_h,
             major,
-            gdop,
             idx: self.idx.clone(),
         })
     }
@@ -594,7 +595,7 @@ impl Problem {
         let push = |queue: &mut Vec<[f64; 3]>, s: [f64; 3]| {
             queue.push(s);
             if always {
-                for m in 0..self.mirrors.len() {
+                for m in 0..self.mirrors().len() {
                     queue.push(self.reflect_clamped(&s, m));
                 }
             }
@@ -630,7 +631,7 @@ impl Problem {
                 // Reflect the solution: if this start fell into the ghost
                 // lobe, its mirror image starts next to the true one.
                 let p = [sol.x[0], sol.x[1], sol.x[2]];
-                for m in 0..self.mirrors.len() {
+                for m in 0..self.mirrors().len() {
                     queue.push(self.reflect_clamped(&p, m));
                 }
             }
@@ -716,8 +717,12 @@ impl Problem {
         out
     }
 
+    fn mirrors(&self) -> &[([f64; 3], [f64; 3])] {
+        self.mirrors.get_or_init(|| mirror_planes(&self.rx, &self.origin))
+    }
+
     fn reflect_clamped(&self, p: &[f64; 3], m: usize) -> [f64; 3] {
-        let (q, n) = &self.mirrors[m];
+        let (q, n) = &self.mirrors()[m];
         let s = 2.0 * ((p[0] - q[0]) * n[0] + (p[1] - q[1]) * n[1] + (p[2] - q[2]) * n[2]);
         let r = [p[0] - s * n[0], p[1] - s * n[1], p[2] - s * n[2]];
         self.to_rel(&clamp_alt(&self.to_abs(&r)))

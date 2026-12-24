@@ -89,6 +89,16 @@ MLAT positions reach the [live map](https://map.flyitalyadsb.com/?utm_source=git
 [API](https://github.com/flyitalyadsb/adsb-api) next to ADS-B, each with its
 source marked. Commercial use is allowed on every plan, Free included.
 
+## Try it: the demo
+
+```sh
+cargo run --release -- demo
+```
+
+The real engine on simulated receivers and aircraft, with nothing to set up: it
+locates three aircraft that send no ADS-B and prints how far off it was. See
+`demo --help` for the number of receivers, the timestamp noise and the seed.
+
 ## Build, test, run
 
 ```sh
@@ -281,6 +291,8 @@ the registry file holds for the whole replay.
 | `src/ready.rs` | `/readyz`, the gated serve listener, the drain on SIGTERM |
 | `src/relay/` | feed input: Beast parser, receiver registry, frames-to-events adapter, cell readers |
 | `src/replay.rs` | offline replay of feed captures |
+| `src/synth.rs` | synthetic receivers, aircraft and traffic |
+| `src/demo.rs` | `mlat-ng demo`: the engine on synthetic traffic |
 | `src/sim.rs` | end-to-end simulation test |
 
 ## Container image

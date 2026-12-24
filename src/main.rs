@@ -14,6 +14,7 @@ mod clock;
 mod clientsim;
 mod coverage;
 mod covworker;
+mod demo;
 mod engine;
 mod geo;
 mod hashing;
@@ -30,6 +31,7 @@ mod replay;
 #[cfg(test)]
 mod sim;
 mod survey;
+mod synth;
 mod solver;
 mod track;
 mod twosite;
@@ -45,7 +47,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Mode S / Mode A/C multilateration server")]
+#[command(
+    version,
+    about = "Mode S / Mode A/C multilateration server",
+    after_help = "Other commands: `mlat-ng demo` (simulated traffic, nothing to set up), `mlat-ng replay` (feed captures). Each has its own --help."
+)]
 struct Args {
     /// mlat-client listen address.
     #[arg(long, default_value = "0.0.0.0:30100", env = "MLAT_NG_LISTEN")]
@@ -121,7 +127,7 @@ struct Args {
     survey_apply: bool,
     #[arg(long, default_value_t = 100.0, env = "MLAT_NG_SURVEY_APPLY_MIN_M")]
     survey_apply_min_m: f64,
-    #[arg(long, default_value = "flyitalyadsb MLAT [mlat-ng]", env = "MLAT_NG_MOTD")]
+    #[arg(long, default_value = "mlat-ng multilateration server", env = "MLAT_NG_MOTD")]
     motd: String,
     #[arg(long, default_value = "https://github.com/flyitalyadsb/mlat-ng", env = "MLAT_NG_SOURCE_URL")]
     source_url: String,
@@ -238,13 +244,17 @@ fn redundancy(args: &Args) -> anyhow::Result<(ready::ReadyConfig, std::time::Dur
 }
 
 fn main() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().collect();
+    // Before the log is set up: the demo prints its report and nothing else.
+    if argv.get(1).is_some_and(|a| a == "demo") {
+        return demo::main(argv[1..].to_vec());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_target(false)
         // No colour codes in `kubectl logs`: only when stdout is a terminal.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
-    let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(|a| a == "replay").unwrap_or(false) {
         return replay::main(argv[1..].to_vec());
     }
